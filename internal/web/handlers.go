@@ -470,11 +470,12 @@ func (s *Server) renderAdminPoll(w http.ResponseWriter, r *http.Request, status,
 		return
 	}
 	data := adminPollData{
-		Poll:           p,
-		Voters:         voters,
-		ShowTotals:     p.State != store.StateDraft,
-		CanUpload:      p.State == store.StateDraft,
-		Editable:       p.State != store.StateClosed,
+		Poll:       p,
+		Voters:     voters,
+		ShowTotals: p.State != store.StateDraft,
+		CanUpload:  p.State == store.StateDraft,
+		// Notes are fixed once voting starts, so every rating sees the same text.
+		Editable:       p.State == store.StateDraft,
 		MaxDescription: maxDescriptionRunes,
 		Added:          added,
 		Saved:          saved,
@@ -598,7 +599,7 @@ func (s *Server) adminUpload(w http.ResponseWriter, r *http.Request) {
 	case !notesOK:
 		failures = append(failures, fmt.Sprintf("A note was over %d characters, so no notes were saved.", maxDescriptionRunes))
 	case len(notes) > 0:
-		if err := s.store.SetDescriptions(r.Context(), notes); err != nil {
+		if err := s.store.SetDescriptions(r.Context(), pollID, notes); err != nil {
 			failures = append(failures, "Your notes couldn't be saved.")
 		}
 	}
@@ -646,9 +647,10 @@ func (s *Server) adminDeletePoll(w http.ResponseWriter, r *http.Request) {
 // named after its item, as in note_<item ID>.
 const notePrefix = "note_"
 
-// saveNotes saves every owner's note in the form. The poll page's action
-// buttons submit the notes form too, so pressing one never throws away notes
-// that haven't been saved. It reports whether the request can go on, and
+// saveNotes saves every owner's note in the form, for the poll in the URL. The
+// poll page's action buttons submit the notes form too, so pressing one never
+// throws away notes that haven't been saved. A note for another poll's item
+// fails the whole request. It reports whether the request can go on, and
 // writes the error page if not.
 func (s *Server) saveNotes(w http.ResponseWriter, r *http.Request) bool {
 	if err := r.ParseForm(); err != nil {
@@ -668,7 +670,7 @@ func (s *Server) saveNotes(w http.ResponseWriter, r *http.Request) bool {
 		}
 		notes[itemID] = note
 	}
-	if err := s.store.SetDescriptions(r.Context(), notes); err != nil {
+	if err := s.store.SetDescriptions(r.Context(), r.PathValue("id"), notes); err != nil {
 		s.fail(w, r, err)
 		return false
 	}
@@ -686,8 +688,8 @@ func (s *Server) adminDeleteItem(w http.ResponseWriter, r *http.Request) {
 	if !s.saveNotes(w, r) {
 		return
 	}
-	pollID, err := s.store.DeleteItem(r.Context(), r.PathValue("id"))
-	if err != nil {
+	pollID := r.PathValue("id")
+	if err := s.store.DeleteItem(r.Context(), pollID, r.PathValue("item")); err != nil {
 		s.fail(w, r, err)
 		return
 	}

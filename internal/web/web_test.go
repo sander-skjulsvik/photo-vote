@@ -727,7 +727,7 @@ func TestNotesAreSavedTogether(t *testing.T) {
 			t.Errorf("item %s's note isn't part of the shared notes form", it.ID)
 		}
 	}
-	for _, action := range []string{"/admin/polls/" + p.ID + "/open", "/admin/items/" + items[0].ID + "/delete"} {
+	for _, action := range []string{"/admin/polls/" + p.ID + "/open", "/admin/polls/" + p.ID + "/items/" + items[0].ID + "/delete"} {
 		if !strings.Contains(page, `form="notes" formaction="`+action+`"`) {
 			t.Errorf("the button for %s doesn't submit the notes form", action)
 		}
@@ -752,12 +752,66 @@ func TestNotesAreSavedTogether(t *testing.T) {
 	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/notes", notes("one", "two", "three")), http.StatusSeeOther)
 	want("after saving", "one", "two", "three")
 
-	wantStatus(t, e.post(o, "/admin/items/"+items[0].ID+"/delete", notes("gone", "2", "3")), http.StatusSeeOther)
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/items/"+items[0].ID+"/delete", notes("gone", "2", "3")), http.StatusSeeOther)
 	want("after removing a photo", "2", "3")
 
 	remaining := url.Values{notePrefix + items[1].ID: {"B"}, notePrefix + items[2].ID: {"C"}}
 	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/open", remaining), http.StatusSeeOther)
 	want("after opening", "B", "C")
+}
+
+// Once voting starts, notes can't change: the page has no note boxes, and a
+// hand-made request is refused.
+func TestNotesAreFixedOnceOpen(t *testing.T) {
+	e := newEnv(t)
+	p, items := e.poll("Open", store.StateOpen, 1)
+	o := e.login(owner)
+
+	if page := e.get(o, "/admin/polls/"+p.ID).Body; strings.Contains(page, `name="`+notePrefix) {
+		t.Error("an open poll's page still has note boxes")
+	}
+	note := url.Values{notePrefix + items[0].ID: {"changed after opening"}}
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/notes", note), http.StatusConflict)
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/close", note), http.StatusConflict)
+
+	got, _ := e.st.Items(bg, p.ID)
+	if got[0].Description != "" {
+		t.Errorf("note changed to %q", got[0].Description)
+	}
+	if q, _ := e.st.Poll(bg, p.ID); q.State != store.StateOpen {
+		t.Errorf("a refused close still changed the state to %s", q.State)
+	}
+	// Closing without notes, as the page does, still works.
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/close", nil), http.StatusSeeOther)
+}
+
+// Every owner route that takes notes or an item works only on the poll in its
+// URL, so a form for one poll can never change another.
+func TestOwnerRoutesOnlyTouchThePollInTheURL(t *testing.T) {
+	e := newEnv(t)
+	a, aItems := e.poll("A", store.StateDraft, 1)
+	b, bItems := e.poll("B", store.StateDraft, 1)
+	o := e.login(owner)
+	otherNote := url.Values{notePrefix + bItems[0].ID: {"changed through A"}}
+
+	for _, action := range []string{"notes", "open", "items/" + aItems[0].ID + "/delete"} {
+		wantStatus(t, e.post(o, "/admin/polls/"+a.ID+"/"+action, otherNote), http.StatusNotFound)
+	}
+	wantStatus(t, e.post(o, "/admin/polls/"+a.ID+"/items/"+bItems[0].ID+"/delete", nil), http.StatusNotFound)
+
+	got, err := e.st.Items(bg, b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Description != "" {
+		t.Errorf("poll B changed through poll A's URLs: %+v", got)
+	}
+	if p, _ := e.st.Poll(bg, a.ID); p.State != store.StateDraft {
+		t.Errorf("poll A was opened by a refused request: state %s", p.State)
+	}
+	if got, _ := e.st.Items(bg, a.ID); len(got) != 1 {
+		t.Errorf("poll A's photo was removed by a refused request")
+	}
 }
 
 // Uploading reloads the page, so it must save the notes typed so far.
