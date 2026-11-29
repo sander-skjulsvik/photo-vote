@@ -10,8 +10,10 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/sander-skjulsvik/photo-vote/internal/auth"
@@ -32,14 +34,25 @@ func main() {
 	addr := flag.String("addr", "localhost:8080", "address for the app")
 	idpAddr := flag.String("idp-addr", "127.0.0.1:9096", "address for the fake login provider")
 	flag.Parse()
+	if err := run(*addr, *idpAddr); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// run returns instead of exiting, so the deferred cleanup always runs. Ctrl+C
+// or a kill (SIGTERM) shuts the server down, and the temporary database and
+// any uploaded photos are deleted with it.
+func run(addr, idpAddr string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	dir, err := os.MkdirTemp("", "photo-vote-dev-")
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	defer os.RemoveAll(dir)
 
-	idp, err := testidp.Start(*idpAddr, clientID, []testidp.User{
+	idp, err := testidp.Start(idpAddr, clientID, []testidp.User{
 		{Sub: "dev-owner", Label: "Owner", Groups: []string{ownerGroup}},
 		{Sub: "dev-voter-1", Label: "Voter 1", Groups: []string{voterGroup}},
 		{Sub: "dev-voter-2", Label: "Voter 2", Groups: []string{voterGroup}},
@@ -47,20 +60,20 @@ func main() {
 		{Sub: "dev-outsider", Label: "Someone with no access", Groups: []string{"other"}},
 	})
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	defer idp.Close()
 
 	st, err := store.Open(filepath.Join(dir, "dev.db"), store.Limits{MaxItemsPerPoll: 50, MaxStorageBytes: 1 << 30})
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	defer st.Close()
 	if err := seed(st); err != nil {
-		log.Fatal(err)
+		return err
 	}
 
-	baseURL := "http://" + *addr
+	baseURL := "http://" + addr
 	am := auth.NewManager(auth.Config{
 		Issuer:       idp.URL,
 		ClientID:     clientID,
@@ -77,12 +90,22 @@ func main() {
 		Logger:      slog.New(slog.NewTextHandler(os.Stdout, nil)),
 	}, st, am)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 
 	fmt.Printf("Open %s and pick a fake user. Data is thrown away on exit.\n", baseURL)
-	server := &http.Server{Addr: *addr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
-	log.Fatal(server.ListenAndServe())
+	server := &http.Server{Addr: addr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	errc := make(chan error, 1)
+	go func() { errc <- server.ListenAndServe() }()
+	select {
+	case err := <-errc:
+		return err
+	case <-ctx.Done():
+		fmt.Println("\nStopping and deleting the dev data.")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return server.Shutdown(shutdownCtx)
+	}
 }
 
 // seed creates one poll in each state, using generated pictures.
