@@ -223,6 +223,7 @@ func (m *Manager) Complete(ctx context.Context, flowID, state, code string) (tok
 
 	token = randomToken()
 	m.mu.Lock()
+	m.pruneLocked() // so expired sessions don't pile up between logins
 	m.sessions[token] = session{identity: id, expires: m.cfg.Now().Add(m.cfg.SessionTTL)}
 	m.mu.Unlock()
 	return token, f.next, nil
