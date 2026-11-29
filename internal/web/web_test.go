@@ -1501,3 +1501,46 @@ func TestAnonymousPollIsLabelled(t *testing.T) {
 		t.Error("an anonymous poll's owner page lists who rated")
 	}
 }
+
+// The owner can see a draft as voters will, with rating turned off. Voters
+// can't, and the draft still looks missing on the voter routes.
+func TestPreviewShowsTheDraftAsVotersWillSeeIt(t *testing.T) {
+	e := newEnv(t)
+	p, items := e.poll("Draft", store.StateDraft, 2)
+	o := e.login(owner)
+	form := url.Values{
+		settingsMarker:           {"1"},
+		pollDescriptionField:     {"POLL-DESCRIPTION"},
+		notePrefix + items[0].ID: {"PHOTO-NOTE"},
+	}
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/notes", form), http.StatusSeeOther)
+
+	if !strings.Contains(e.get(o, "/admin/polls/"+p.ID).Body, `href="/admin/polls/`+p.ID+`/preview"`) {
+		t.Error("the manage page has no link to the preview")
+	}
+	res := e.get(o, "/admin/polls/"+p.ID+"/preview")
+	wantStatus(t, res, http.StatusOK)
+	for _, want := range []string{
+		"POLL-DESCRIPTION",
+		"PHOTO-NOTE",
+		"This poll isn't anonymous.", // the form above left the box unticked
+		`<fieldset class="stars" disabled>`,
+		"/images/" + items[0].PhotoID,
+		"/images/" + items[1].PhotoID,
+		"<strong>Preview.</strong>",
+	} {
+		if !strings.Contains(res.Body, want) {
+			t.Errorf("the preview doesn't show %q", want)
+		}
+	}
+	if n := strings.Count(res.Body, "<form"); n != strings.Count(res.Body, `<form method="post" action="/logout"`) {
+		t.Error("the preview has a form other than logout, so something on it could change the poll")
+	}
+	wantStatus(t, e.get(o, "/images/"+items[0].PhotoID), http.StatusOK)
+
+	v := e.login(voterA)
+	wantStatus(t, e.get(v, "/admin/polls/"+p.ID+"/preview"), http.StatusForbidden)
+	wantStatus(t, e.get(v, "/polls/"+p.ID), http.StatusNotFound)
+	wantStatus(t, e.get(v, "/images/"+items[0].PhotoID), http.StatusNotFound)
+	wantStatus(t, e.get(o, "/admin/polls/no-such-poll/preview"), http.StatusNotFound)
+}

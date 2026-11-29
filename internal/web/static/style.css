@@ -84,7 +84,7 @@ header.site form { margin: 0; }
 .back a::before { content: "‹" / ""; font-size: 1.6rem; line-height: 1; margin-top: -.15rem; }
 
 /* Buttons: filled for the main action, tinted for the rest. */
-button {
+button, a.button {
   font: inherit;
   font-weight: 600;
   min-height: 44px;
@@ -96,8 +96,11 @@ button {
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
 }
-button:active { opacity: .7; }
-button.secondary { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
+a.button { display: inline-flex; align-items: center; text-decoration: none; }
+button:active, a.button:active { opacity: .7; }
+button:disabled, .stars:disabled { opacity: .45; cursor: not-allowed; }
+.stars:disabled label { cursor: not-allowed; }
+button.secondary, a.button.secondary { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
 button.danger { background: var(--error); color: var(--error-text); }
 button.secondary.danger { background: color-mix(in srgb, var(--error) 12%, transparent); color: var(--error); }
 button.link {

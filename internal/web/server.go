@@ -95,6 +95,7 @@ func (s *Server) routes() []route {
 		{pattern: "GET /admin", access: accessOwner, handler: s.adminHome},
 		{pattern: "POST /admin/polls", access: accessOwner, handler: s.adminCreatePoll},
 		{pattern: "GET /admin/polls/{id}", access: accessOwner, handler: s.adminPoll},
+		{pattern: "GET /admin/polls/{id}/preview", access: accessOwner, handler: s.adminPreview},
 		{pattern: "POST /admin/polls/{id}/photos", access: accessOwner, handler: s.adminUpload, bodyLimit: maxUploadBytes},
 		{pattern: "POST /admin/polls/{id}/notes", access: accessOwner, handler: s.adminSaveNotes},
 		{pattern: "POST /admin/polls/{id}/open", access: accessOwner, handler: s.adminSetState(store.StateDraft, store.StateOpen)},

@@ -243,6 +243,9 @@ type pollData struct {
 	Rated   int
 	CanRate bool
 	Saved   bool
+	// Preview shows the owner the page as a voter would see it, with rating
+	// turned off.
+	Preview bool
 }
 
 func (s *Server) pollPage(w http.ResponseWriter, r *http.Request) {
@@ -271,6 +274,12 @@ func (s *Server) pollPage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	data := pollData{Poll: p, CanRate: id.Voter, Rated: len(scores), Saved: r.URL.Query().Get("saved") == "1"}
+	data.Items = voteItems(items, scores)
+	s.render(w, r, http.StatusOK, "poll", p.Title, data)
+}
+
+func voteItems(items []store.Item, scores map[string]int) []voteItem {
+	var out []voteItem
 	for n, it := range items {
 		v := voteItem{Item: it, Number: n + 1, Score: scores[it.ID]}
 		// Highest first: the stylesheet shows them in reverse, which lets plain
@@ -282,9 +291,27 @@ func (s *Server) pollPage(w http.ResponseWriter, r *http.Request) {
 				Checked: v.Score == value,
 			})
 		}
-		data.Items = append(data.Items, v)
+		out = append(out, v)
 	}
-	s.render(w, r, http.StatusOK, "poll", p.Title, data)
+	return out
+}
+
+// adminPreview shows the owner a poll as voters see it while it's open, in any
+// state, so mistakes can be caught before everything is fixed at open. Rating
+// is turned off, and nothing on the page can change the poll.
+func (s *Server) adminPreview(w http.ResponseWriter, r *http.Request) {
+	p, err := s.store.Poll(r.Context(), r.PathValue("id"))
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	items, err := s.store.Items(r.Context(), p.ID)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	data := pollData{Poll: p, Preview: true, Items: voteItems(items, nil)}
+	s.render(w, r, http.StatusOK, "poll", "Preview: "+p.Title, data)
 }
 
 type resultItem struct {

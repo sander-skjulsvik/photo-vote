@@ -47,6 +47,7 @@
 </section>
 {{end}}
 <div class="actions">
+<a class="button secondary" href="/admin/polls/{{.Data.Poll.ID}}/preview">Preview as a voter</a>
 {{if .Data.CanUpload}}
 <button form="notes" formaction="/admin/polls/{{.Data.Poll.ID}}/open">Open for voting</button>
 {{else if eq .Data.Poll.State "open"}}
