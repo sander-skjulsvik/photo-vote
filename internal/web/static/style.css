@@ -183,3 +183,15 @@ ul.polls li { padding: .6rem 0; border-bottom: 1px solid var(--line); }
 @media (prefers-reduced-motion: no-preference) {
   html { scroll-behavior: smooth; }
 }
+
+/* The owner's note explains a photo's intent. It must not read as a caption on the photo itself. */
+.owner-note {
+  margin: .25rem 0 .5rem;
+  padding: .4rem .6rem;
+  border-left: 3px solid var(--accent);
+  background: var(--notice);
+  border-radius: 0 6px 6px 0;
+  font-size: .95rem;
+}
+.owner-note .note-label { font-weight: 600; color: var(--muted); }
+.hint { margin: 0; font-size: .9rem; color: var(--muted); }

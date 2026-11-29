@@ -706,6 +706,9 @@ func TestDescriptionsAreShownAndEscaped(t *testing.T) {
 	if !strings.Contains(page, "Warm &amp; friendly") {
 		t.Error("the description isn't on the voter's page")
 	}
+	if !strings.Contains(page, "Owner's note:") {
+		t.Error("the description isn't marked as the owner's note on the voter's page")
+	}
 	if strings.Contains(page, "<script") {
 		t.Error("a script tag got through unescaped")
 	}

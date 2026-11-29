@@ -37,12 +37,13 @@
   {{end}}
   {{if $.Data.Editable}}
   <form class="stack" method="post" action="/admin/items/{{.ID}}/description">
-    <label for="d-{{.ID}}">Description for voters (optional)</label>
-    <textarea id="d-{{.ID}}" name="description" rows="2" maxlength="{{$.Data.MaxDescription}}">{{.Description}}</textarea>
-    <button class="secondary">Save description</button>
+    <label for="d-{{.ID}}">Note for voters (optional)</label>
+    <p class="hint" id="dh-{{.ID}}">Explain what this photo is meant to show. Voters see it under the photo, marked as your note.</p>
+    <textarea id="d-{{.ID}}" name="description" rows="2" maxlength="{{$.Data.MaxDescription}}" aria-describedby="dh-{{.ID}}" placeholder="e.g. Meant to look relaxed and outdoorsy">{{.Description}}</textarea>
+    <button class="secondary">Save note</button>
   </form>
   {{else if .Description}}
-  <p>{{.Description}}</p>
+  <p class="owner-note"><span class="note-label">Owner's note:</span> {{.Description}}</p>
   {{end}}
   {{if $.Data.CanUpload}}
   <form method="post" action="/admin/items/{{.ID}}/delete"><button class="secondary danger">Remove photo</button></form>
