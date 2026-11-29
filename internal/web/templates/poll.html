@@ -1,7 +1,7 @@
 {{define "content"}}
 {{if .Data.Preview}}
 <p class="back"><a href="/admin/polls/{{.Data.Poll.ID}}">Back to managing this poll</a></p>
-<p class="notice preview" role="status"><strong>Preview.</strong> This is what voters will see once the poll is open. Rating is turned off here.</p>
+<p class="notice preview" role="status"><strong>Preview.</strong> This is what voters will see once the poll is open. Rating is turned off here. The photos are in upload order; each voter sees them in an order of their own.</p>
 {{else}}
 <p class="back"><a href="/">All polls</a></p>
 {{end}}

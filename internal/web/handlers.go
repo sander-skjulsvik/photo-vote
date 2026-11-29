@@ -7,8 +7,10 @@ import (
 	"html/template"
 	"io"
 	"io/fs"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -274,8 +276,19 @@ func (s *Server) pollPage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	data := pollData{Poll: p, CanRate: id.Voter, Rated: len(scores), Saved: r.URL.Query().Get("saved") == "1"}
-	data.Items = voteItems(items, scores)
+	data.Items = voteItems(s.personalOrder(p.ID, id, items), scores)
 	s.render(w, r, http.StatusOK, "poll", p.Title, data)
+}
+
+// personalOrder shuffles a poll's photos into the order this person sees them
+// in, so no photo is first for everyone. The order is worked out from a keyed
+// hash rather than stored, and stays the same on every load, so the photos
+// don't move after each save.
+func (s *Server) personalOrder(pollID string, id auth.Identity, items []store.Item) []store.Item {
+	out := slices.Clone(items)
+	rng := rand.New(rand.NewChaCha8(orderSeed(s.cfg.VoterSecret, pollID, id.Sub)))
+	rng.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
+	return out
 }
 
 func voteItems(items []store.Item, scores map[string]int) []voteItem {
@@ -345,7 +358,8 @@ func (s *Server) resultsPage(w http.ResponseWriter, r *http.Request, p store.Pol
 		}
 	}
 	data := resultsData{Poll: p, Voters: voters, Voter: id.Voter}
-	for n, it := range items {
+	// Numbered as on this person's own poll page.
+	for n, it := range s.personalOrder(p.ID, id, items) {
 		t := totals[it.ID]
 		data.Items = append(data.Items, resultItem{Item: it, Number: n + 1, Count: t.Count, Average: t.Average, Own: own[it.ID]})
 	}

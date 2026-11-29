@@ -324,8 +324,20 @@ func (s *Server) clearCookie(w http.ResponseWriter, name string) {
 // across polls. Each field is length-prefixed so two different inputs can never
 // produce the same message.
 func VoterHash(secret []byte, pollID, sub string) []byte {
+	return keyedHash(secret, pollID, sub)
+}
+
+// orderSeed seeds the order a person sees a poll's photos in. It's keyed and
+// per poll like VoterHash, with a label of its own so it can never equal one.
+func orderSeed(secret []byte, pollID, sub string) [32]byte {
+	var seed [32]byte
+	copy(seed[:], keyedHash(secret, "photo order", pollID, sub))
+	return seed
+}
+
+func keyedHash(secret []byte, fields ...string) []byte {
 	mac := hmac.New(sha256.New, secret)
-	for _, field := range []string{pollID, sub} {
+	for _, field := range fields {
 		var size [8]byte
 		binary.BigEndian.PutUint64(size[:], uint64(len(field)))
 		mac.Write(size[:])

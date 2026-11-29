@@ -16,6 +16,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1543,4 +1545,86 @@ func TestPreviewShowsTheDraftAsVotersWillSeeIt(t *testing.T) {
 	wantStatus(t, e.get(v, "/polls/"+p.ID), http.StatusNotFound)
 	wantStatus(t, e.get(v, "/images/"+items[0].PhotoID), http.StatusNotFound)
 	wantStatus(t, e.get(o, "/admin/polls/no-such-poll/preview"), http.StatusNotFound)
+}
+
+var photoOnPage = regexp.MustCompile(`<img src="/images/([0-9a-f]+)"[\s\S]*?<h2>Photo (\d+)</h2>`)
+
+// photoOrder lists the photo IDs on a page in the order shown, with the number
+// each is labelled with.
+func photoOrder(page string) (ids []string, numbers map[string]string) {
+	numbers = map[string]string{}
+	for _, m := range photoOnPage.FindAllStringSubmatch(page, -1) {
+		ids = append(ids, m[1])
+		numbers[m[1]] = m[2]
+	}
+	return ids, numbers
+}
+
+// Each voter sees the photos in an order of their own, so no photo is first
+// for everyone. The order stays put across loads and saves, so photos don't
+// move after rating. The owner's pages keep upload order.
+func TestPhotosAreShuffledPerVoter(t *testing.T) {
+	e := newEnv(t)
+	const n = 8 // two voters get the same order once in 40320
+	p, items := e.poll("Open", store.StateOpen, n)
+	var uploadOrder []string
+	for _, it := range items {
+		uploadOrder = append(uploadOrder, it.PhotoID)
+	}
+	a, b, o := e.login(voterA), e.login(voterB), e.login(owner)
+
+	orderA, _ := photoOrder(e.get(a, "/polls/"+p.ID).Body)
+	orderB, _ := photoOrder(e.get(b, "/polls/"+p.ID).Body)
+	if len(orderA) != n || len(orderB) != n {
+		t.Fatalf("test is broken: found %d and %d photos", len(orderA), len(orderB))
+	}
+	if slices.Equal(orderA, orderB) {
+		t.Error("two voters see the same order")
+	}
+	if slices.Equal(orderA, uploadOrder) && slices.Equal(orderB, uploadOrder) {
+		t.Error("voters see upload order")
+	}
+
+	wantStatus(t, e.post(a, "/polls/"+p.ID+"/ratings", rate(items, 5, 4, 3)), http.StatusSeeOther)
+	again, _ := photoOrder(e.get(a, "/polls/"+p.ID+"?saved=1").Body)
+	if !slices.Equal(again, orderA) {
+		t.Error("the photos moved after saving")
+	}
+	relogged, _ := photoOrder(e.get(e.login(voterA), "/polls/"+p.ID).Body)
+	if !slices.Equal(relogged, orderA) {
+		t.Error("the order changed with a new login")
+	}
+
+	if got, _ := photoOrder(e.get(o, "/admin/polls/"+p.ID).Body); !slices.Equal(got, uploadOrder) {
+		t.Error("the manage page isn't in upload order")
+	}
+	if got, _ := photoOrder(e.get(o, "/admin/polls/"+p.ID+"/preview").Body); !slices.Equal(got, uploadOrder) {
+		t.Error("the preview isn't in upload order")
+	}
+
+	// After close, each photo keeps the number the voter knew it by.
+	_, numbersOpen := photoOrder(e.get(a, "/polls/"+p.ID).Body)
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/close", nil), http.StatusSeeOther)
+	_, numbersClosed := photoOrder(e.get(a, "/polls/"+p.ID).Body)
+	for id, num := range numbersOpen {
+		if numbersClosed[id] != num {
+			t.Errorf("photo %s was number %s while open and %s in the results", id, num, numbersClosed[id])
+		}
+	}
+}
+
+// Another poll gets a different order, so one person's order can't be followed
+// across polls either.
+func TestOrderDiffersBetweenPolls(t *testing.T) {
+	secret := []byte("test-only-secret")
+	if orderSeed(secret, "poll-1", "sub") == orderSeed(secret, "poll-2", "sub") {
+		t.Error("two polls give the same seed")
+	}
+	if orderSeed(secret, "poll-1", "sub") == orderSeed(secret, "poll-1", "other") {
+		t.Error("two people give the same seed")
+	}
+	seed := orderSeed(secret, "poll-1", "sub")
+	if bytes.Equal(seed[:], VoterHash(secret, "poll-1", "sub")) {
+		t.Error("the order seed equals the voter hash")
+	}
 }
