@@ -8,7 +8,7 @@
 {{if .Data.Polls}}
 <h2>All polls</h2>
 <ul class="polls">
-  {{range .Data.Polls}}<li><a href="/admin/polls/{{.ID}}">{{.Title}}</a> <span class="badge">{{.State}}</span></li>{{end}}
+  {{range .Data.Polls}}<li><a href="/admin/polls/{{.ID}}">{{.Title}}</a> <span class="badge badge-{{.State}}">{{.State}}</span></li>{{end}}
 </ul>
 {{end}}
 {{end}}

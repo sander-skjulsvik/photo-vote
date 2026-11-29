@@ -1,4 +1,5 @@
 {{define "content"}}
+<p class="back"><a href="/">All polls</a></p>
 <h1>{{.Data.Poll.Title}}</h1>
 {{if .Data.Saved}}<p class="notice" role="status">Your ratings are saved. You can change them until the poll closes.</p>{{end}}
 {{if .Data.CanRate}}

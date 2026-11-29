@@ -1,6 +1,6 @@
 {{define "content"}}
-<p><a href="/admin">← All polls</a></p>
-<h1>{{.Data.Poll.Title}} <span class="badge">{{.Data.Poll.State}}</span></h1>
+<p class="back"><a href="/admin">All polls</a></p>
+<h1>{{.Data.Poll.Title}} <span class="badge badge-{{.Data.Poll.State}}">{{.Data.Poll.State}}</span></h1>
 {{if .Data.Added}}<p class="notice" role="status">Added {{plural .Data.Added "photo"}}.</p>{{end}}
 {{if .Data.Saved}}<p class="notice" role="status">Notes saved.</p>{{end}}
 {{if .Data.Failures}}
@@ -25,6 +25,7 @@
      included, submit it too through form= and formaction=, so they save the
      notes first and nothing typed is lost. */}}
 <form id="notes" method="post" action="/admin/polls/{{.Data.Poll.ID}}/notes"></form>
+<div class="actions">
 {{if .Data.CanUpload}}
 <button form="notes" formaction="/admin/polls/{{.Data.Poll.ID}}/open">Open for voting</button>
 {{else if eq .Data.Poll.State "open"}}
@@ -32,6 +33,7 @@
 {{else}}
 <form method="post" action="/admin/polls/{{.Data.Poll.ID}}/reopen"><button>Reopen voting</button></form>
 {{end}}
+</div>
 
 {{if .Data.ShowTotals}}<p>{{people .Data.Voters}} rated at least one photo.</p>{{end}}
 
