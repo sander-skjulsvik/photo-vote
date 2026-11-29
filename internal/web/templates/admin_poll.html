@@ -2,7 +2,7 @@
 <p class="back"><a href="/admin">All polls</a></p>
 <h1>{{.Data.Poll.Title}} <span class="badge badge-{{.Data.Poll.State}}">{{.Data.Poll.State}}</span></h1>
 {{if .Data.Added}}<p class="notice" role="status">Added {{plural .Data.Added "photo"}}.</p>{{end}}
-{{if .Data.Saved}}<p class="notice" role="status">Notes saved.</p>{{end}}
+{{if .Data.Saved}}<p class="notice" role="status">The description and notes are saved.</p>{{end}}
 {{if .Data.Failures}}
 <div class="notice error" role="alert">
   <p>Some files weren't added:</p>
@@ -25,7 +25,29 @@
      included, submit it too through form= and formaction=, so they save the
      notes first and nothing typed is lost. */}}
 <form id="notes" method="post" action="/admin/polls/{{.Data.Poll.ID}}/notes"></form>
+{{if .Data.Editable}}
+<section class="panel">
+  <h2>About this poll</h2>
+  <input type="hidden" name="settings" value="1" form="notes">
+  <div class="stack">
+    <label for="poll-description">Description for voters (optional)</label>
+    <p class="hint" id="poll-description-hint">Shown at the top of the poll, for example what the photos are for and what to rate them on. It can't change once the poll opens.</p>
+    <textarea id="poll-description" name="poll_description" form="notes" rows="3" maxlength="{{.Data.MaxPollDesc}}" aria-describedby="poll-description-hint">{{.Data.Poll.Description}}</textarea>
+  </div>
+  <div class="stack">
+    <label class="check"><input type="checkbox" name="anonymous" value="1" form="notes" aria-describedby="anonymous-hint"{{if .Data.Poll.Anonymous}} checked{{end}}> Anonymous voting</label>
+    <p class="hint" id="anonymous-hint">Anonymous: you see only averages and counts. Untick it to see who gave which rating. Voters are told which kind of poll it is, and it can't change once the poll opens.</p>
+  </div>
+</section>
+{{else}}
+<section class="panel">
+  <h2>About this poll</h2>
+  {{if .Data.Poll.Description}}<p class="poll-description">{{.Data.Poll.Description}}</p>{{end}}
+  <p class="anonymity">{{if .Data.Poll.Anonymous}}Anonymous: you see averages and counts, not who gave what.{{else}}Named: you see who gave which rating.{{end}}</p>
+</section>
+{{end}}
 <div class="actions">
+<a class="button secondary" href="/admin/polls/{{.Data.Poll.ID}}/preview">Preview as a voter</a>
 {{if .Data.CanUpload}}
 <button form="notes" formaction="/admin/polls/{{.Data.Poll.ID}}/open">Open for voting</button>
 {{else if eq .Data.Poll.State "open"}}
@@ -45,7 +67,20 @@
   </a>
   <div class="caption"><h2>Photo {{.Number}}</h2></div>
   {{if $.Data.ShowTotals}}
-  <p class="total">{{if .Count}}<strong>{{average .Average}} ★</strong> average from {{plural .Count "rating"}}{{else}}No ratings yet{{end}}</p>
+  <p class="total">{{if .Count}}<strong>{{average .Average}} ★</strong> average from {{plural .Count "rating"}}{{if .ShowStdDev}}<span class="stddev">, standard deviation {{average .StdDev}}</span>{{end}}{{else}}No ratings yet{{end}}</p>
+  {{if .Named}}
+  <ul class="named-ratings" aria-label="Who gave which rating">
+    {{range .Named}}<li><span class="voter-name">{{if .Name}}{{.Name}}{{else}}(no name from login){{end}}</span> <span>{{.Score}} ★</span></li>{{end}}
+  </ul>
+  {{end}}
+  {{if .Comments}}
+  <div class="comments">
+    <h3>{{plural (len .Comments) "comment"}}</h3>
+    <ul>
+      {{range .Comments}}<li>{{if not $.Data.Poll.Anonymous}}<span class="voter-name">{{if .Name}}{{.Name}}{{else}}(no name from login){{end}}:</span> {{end}}<span class="comment-body">{{.Body}}</span></li>{{end}}
+    </ul>
+  </div>
+  {{end}}
   {{end}}
   {{if $.Data.Editable}}
   <div class="stack">
@@ -62,8 +97,8 @@
 </article>
 {{end}}
 </div>
-{{if and .Data.Editable .Data.Items}}
-<div class="notes-bar"><button form="notes">Save notes</button> <span class="hint">Saves the notes on every photo at once.</span></div>
+{{if .Data.Editable}}
+<div class="notes-bar"><button form="notes">Save notes</button> <span class="hint">Saves the description and the notes on every photo at once.</span></div>
 {{end}}
 
 <section class="panel danger-zone">

@@ -7,12 +7,15 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
+	"slices"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -47,10 +50,43 @@ type Limits struct {
 
 // Poll is a set of items that voters rate.
 type Poll struct {
-	ID        string
-	Title     string
+	ID    string
+	Title string
+	// Description is shown to voters at the top of the poll. It can be empty,
+	// and only changes while the poll is a draft.
+	Description string
+	// Anonymous polls store ratings under the keyed hash only. Named polls also
+	// store each voter's name, so the owner sees who gave what.
+	Anonymous bool
 	State     State
 	CreatedAt time.Time
+}
+
+// Settings are the parts of a poll the owner sets on the manage page. Like the
+// notes, they can only change while the poll is a draft.
+type Settings struct {
+	Description string
+	Anonymous   bool
+}
+
+// Voter is the person saving ratings: the keyed hash their ratings are stored
+// under, and their name, which is stored only in a named poll.
+type Voter struct {
+	Hash []byte
+	Name string
+}
+
+// Comment is a voter's comment as the owner sees it. Name is empty in an
+// anonymous poll.
+type Comment struct {
+	Name string
+	Body string
+}
+
+// NamedRating is one person's rating in a named poll.
+type NamedRating struct {
+	Name  string
+	Score int
 }
 
 // Item is the thing being rated. It has one photo for now, and is separate
@@ -82,6 +118,8 @@ type StoredPhoto struct {
 type Total struct {
 	Count   int
 	Average float64
+	// StdDev is the population standard deviation of the scores.
+	StdDev float64
 }
 
 // Store is the database handle.
@@ -121,6 +159,30 @@ CREATE TABLE ratings (
 	PRIMARY KEY (voter_hash, item_id)
 ) WITHOUT ROWID;
 CREATE INDEX ratings_item ON ratings(item_id);
+`, `
+-- Existing polls get an empty description.
+ALTER TABLE polls ADD COLUMN description TEXT NOT NULL DEFAULT '';
+`, `
+-- Existing polls stay anonymous.
+ALTER TABLE polls ADD COLUMN anonymous INTEGER NOT NULL DEFAULT 1 CHECK (anonymous IN (0, 1));
+-- Names of the people who rated in a named poll, next to the keyed hash their
+-- ratings are stored under. Anonymous polls never have rows here.
+CREATE TABLE voters (
+	poll_id    TEXT NOT NULL REFERENCES polls(id) ON DELETE CASCADE,
+	voter_hash BLOB NOT NULL,
+	name       TEXT NOT NULL,
+	PRIMARY KEY (poll_id, voter_hash)
+) WITHOUT ROWID;
+`, `
+-- One private comment per voter per item, stored like ratings: under the
+-- keyed hash, with no timestamp and no rowid.
+CREATE TABLE comments (
+	voter_hash BLOB NOT NULL,
+	item_id    TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+	body       TEXT NOT NULL CHECK (length(body) > 0),
+	PRIMARY KEY (voter_hash, item_id)
+) WITHOUT ROWID;
+CREATE INDEX comments_item ON comments(item_id);
 `}
 
 // Open opens the database at path and brings its schema up to date.
@@ -198,12 +260,26 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
+const pollColumns = `id, title, description, anonymous, state, created_at`
+
+type scanner interface{ Scan(dest ...any) error }
+
+func scanPoll(row scanner) (Poll, error) {
+	var p Poll
+	var created int64
+	if err := row.Scan(&p.ID, &p.Title, &p.Description, &p.Anonymous, &p.State, &created); err != nil {
+		return Poll{}, err
+	}
+	p.CreatedAt = time.Unix(created, 0).UTC()
+	return p, nil
+}
+
 // CreatePoll adds a new draft poll.
 func (s *Store) CreatePoll(ctx context.Context, title string) (Poll, error) {
-	p := Poll{ID: newID(), Title: title, State: StateDraft, CreatedAt: time.Now().UTC().Truncate(time.Second)}
+	p := Poll{ID: newID(), Title: title, Anonymous: true, State: StateDraft, CreatedAt: time.Now().UTC().Truncate(time.Second)}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO polls (id, title, state, created_at) VALUES (?, ?, ?, ?)`,
-		p.ID, p.Title, p.State, p.CreatedAt.Unix())
+		`INSERT INTO polls (id, title, anonymous, state, created_at) VALUES (?, ?, ?, ?, ?)`,
+		p.ID, p.Title, p.Anonymous, p.State, p.CreatedAt.Unix())
 	if err != nil {
 		return Poll{}, fmt.Errorf("create poll: %w", err)
 	}
@@ -212,7 +288,7 @@ func (s *Store) CreatePoll(ctx context.Context, title string) (Poll, error) {
 
 // Polls lists polls in the given states, newest first.
 func (s *Store) Polls(ctx context.Context, states ...State) ([]Poll, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, title, state, created_at FROM polls ORDER BY created_at DESC, id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+pollColumns+` FROM polls ORDER BY created_at DESC, id`)
 	if err != nil {
 		return nil, fmt.Errorf("list polls: %w", err)
 	}
@@ -224,12 +300,10 @@ func (s *Store) Polls(ctx context.Context, states ...State) ([]Poll, error) {
 	}
 	var polls []Poll
 	for rows.Next() {
-		var p Poll
-		var created int64
-		if err := rows.Scan(&p.ID, &p.Title, &p.State, &created); err != nil {
+		p, err := scanPoll(rows)
+		if err != nil {
 			return nil, fmt.Errorf("read poll: %w", err)
 		}
-		p.CreatedAt = time.Unix(created, 0).UTC()
 		if want[p.State] {
 			polls = append(polls, p)
 		}
@@ -239,18 +313,13 @@ func (s *Store) Polls(ctx context.Context, states ...State) ([]Poll, error) {
 
 // Poll returns one poll.
 func (s *Store) Poll(ctx context.Context, id string) (Poll, error) {
-	var p Poll
-	var created int64
-	err := s.db.QueryRowContext(ctx,
-		`SELECT id, title, state, created_at FROM polls WHERE id = ?`, id,
-	).Scan(&p.ID, &p.Title, &p.State, &created)
+	p, err := scanPoll(s.db.QueryRowContext(ctx, `SELECT `+pollColumns+` FROM polls WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Poll{}, ErrNotFound
 	}
 	if err != nil {
 		return Poll{}, fmt.Errorf("read poll: %w", err)
 	}
-	p.CreatedAt = time.Unix(created, 0).UTC()
 	return p, nil
 }
 
@@ -392,11 +461,37 @@ func (s *Store) SetDescription(ctx context.Context, itemID, description string) 
 // returns ErrNotFound. Either all of them change or none do. Only drafts can
 // change.
 func (s *Store) SetDescriptions(ctx context.Context, pollID string, descriptions map[string]string) error {
-	if len(descriptions) == 0 {
+	return s.SaveDraft(ctx, pollID, nil, descriptions)
+}
+
+// SaveDraft saves the owner's edits to a draft in one transaction: the poll's
+// settings, unless settings is nil, and the notes keyed by item ID. Every item
+// must belong to pollID, or it returns ErrNotFound. Either everything changes
+// or nothing does. It returns ErrConflict once the poll has opened, so every
+// voter sees the same text.
+func (s *Store) SaveDraft(ctx context.Context, pollID string, settings *Settings, notes map[string]string) error {
+	if settings == nil && len(notes) == 0 {
 		return nil
 	}
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
-		for itemID, description := range descriptions {
+		if settings != nil {
+			var state State
+			err := tx.QueryRowContext(ctx, `SELECT state FROM polls WHERE id = ?`, pollID).Scan(&state)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			if err != nil {
+				return err
+			}
+			if state != StateDraft {
+				return ErrConflict
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE polls SET description = ?, anonymous = ? WHERE id = ?`,
+				settings.Description, settings.Anonymous, pollID); err != nil {
+				return err
+			}
+		}
+		for itemID, description := range notes {
 			state, err := pollItemState(ctx, tx, pollID, itemID)
 			if err != nil {
 				return err
@@ -411,7 +506,7 @@ func (s *Store) SetDescriptions(ctx context.Context, pollID string, descriptions
 		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("set descriptions: %w", err)
+		return fmt.Errorf("save draft: %w", err)
 	}
 	return nil
 }
@@ -479,14 +574,23 @@ func (s *Store) Photo(ctx context.Context, photoID string) (StoredPhoto, error) 
 	return ph, nil
 }
 
-// SaveRatings applies one voter's changes to a poll in one transaction. A score
-// of 0 clears the rating, and items not in scores are left as they are. It
+// SaveRatings saves one voter's ratings. See SaveVotes.
+func (s *Store) SaveRatings(ctx context.Context, pollID string, voter Voter, scores map[string]int) error {
+	return s.SaveVotes(ctx, pollID, voter, scores, nil)
+}
+
+// SaveVotes applies one voter's ratings and comments to a poll in one
+// transaction. A score of 0 or an empty comment clears it, and items not in the
+// maps are left as they are. It
 // returns ErrConflict if the poll isn't open, which also covers a poll closing
-// while the voter's form was on screen.
-func (s *Store) SaveRatings(ctx context.Context, pollID string, voterHash []byte, scores map[string]int) error {
+// while the voter's form was on screen. The voter's name is stored only if the
+// poll is named; in an anonymous poll it never reaches the database.
+func (s *Store) SaveVotes(ctx context.Context, pollID string, voter Voter, scores map[string]int, comments map[string]string) error {
+	voterHash := voter.Hash
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		var state State
-		err := tx.QueryRowContext(ctx, `SELECT state FROM polls WHERE id = ?`, pollID).Scan(&state)
+		var anonymous bool
+		err := tx.QueryRowContext(ctx, `SELECT state, anonymous FROM polls WHERE id = ?`, pollID).Scan(&state, &anonymous)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -496,20 +600,22 @@ func (s *Store) SaveRatings(ctx context.Context, pollID string, voterHash []byte
 		if state != StateOpen {
 			return ErrConflict
 		}
+		if !anonymous {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO voters (poll_id, voter_hash, name) VALUES (?, ?, ?)
+				ON CONFLICT (poll_id, voter_hash) DO UPDATE SET name = excluded.name`,
+				pollID, voterHash, voter.Name); err != nil {
+				return err
+			}
+		}
 		for itemID, score := range scores {
 			if score < 0 || score > 5 {
 				return fmt.Errorf("score out of range")
 			}
-			var exists bool
-			err := tx.QueryRowContext(ctx,
-				`SELECT EXISTS (SELECT 1 FROM items WHERE id = ? AND poll_id = ?)`, itemID, pollID,
-			).Scan(&exists)
-			if err != nil {
+			if err := checkItem(ctx, tx, pollID, itemID); err != nil {
 				return err
 			}
-			if !exists {
-				return ErrNotFound
-			}
+			var err error
 			if score == 0 {
 				_, err = tx.ExecContext(ctx, `DELETE FROM ratings WHERE voter_hash = ? AND item_id = ?`, voterHash, itemID)
 			} else {
@@ -522,12 +628,102 @@ func (s *Store) SaveRatings(ctx context.Context, pollID string, voterHash []byte
 				return err
 			}
 		}
+		for itemID, body := range comments {
+			if err := checkItem(ctx, tx, pollID, itemID); err != nil {
+				return err
+			}
+			var err error
+			if body == "" {
+				_, err = tx.ExecContext(ctx, `DELETE FROM comments WHERE voter_hash = ? AND item_id = ?`, voterHash, itemID)
+			} else {
+				_, err = tx.ExecContext(ctx, `
+					INSERT INTO comments (voter_hash, item_id, body) VALUES (?, ?, ?)
+					ON CONFLICT (voter_hash, item_id) DO UPDATE SET body = excluded.body`,
+					voterHash, itemID, body)
+			}
+			if err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("save ratings: %w", err)
+		return fmt.Errorf("save votes: %w", err)
 	}
 	return nil
+}
+
+// checkItem returns ErrNotFound unless itemID is one of pollID's items.
+func checkItem(ctx context.Context, tx *sql.Tx, pollID, itemID string) error {
+	var exists bool
+	err := tx.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM items WHERE id = ? AND poll_id = ?)`, itemID, pollID,
+	).Scan(&exists)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// VoterComments returns one voter's own comments in a poll, by item ID.
+func (s *Store) VoterComments(ctx context.Context, pollID string, voterHash []byte) (map[string]string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT c.item_id, c.body
+		FROM comments c JOIN items i ON i.id = c.item_id
+		WHERE i.poll_id = ? AND c.voter_hash = ?`, pollID, voterHash)
+	if err != nil {
+		return nil, fmt.Errorf("read comments: %w", err)
+	}
+	defer rows.Close()
+	comments := make(map[string]string)
+	for rows.Next() {
+		var itemID, body string
+		if err := rows.Scan(&itemID, &body); err != nil {
+			return nil, fmt.Errorf("read comment: %w", err)
+		}
+		comments[itemID] = body
+	}
+	return comments, rows.Err()
+}
+
+// Comments returns every comment in a poll, for the owner, by item ID. In a
+// named poll each has the writer's name, sorted by name. In an anonymous poll
+// there's no name, and they're sorted by text: in stored order, one person's
+// comments would be in the same place under every photo, which ties them
+// together.
+func (s *Store) Comments(ctx context.Context, pollID string) (map[string][]Comment, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT c.item_id, CASE WHEN p.anonymous = 0 THEN COALESCE(v.name, '') ELSE '' END, c.body
+		FROM comments c
+		JOIN items i ON i.id = c.item_id
+		JOIN polls p ON p.id = i.poll_id
+		LEFT JOIN voters v ON p.anonymous = 0 AND v.poll_id = i.poll_id AND v.voter_hash = c.voter_hash
+		WHERE i.poll_id = ?`, pollID)
+	if err != nil {
+		return nil, fmt.Errorf("read comments: %w", err)
+	}
+	defer rows.Close()
+	comments := make(map[string][]Comment)
+	for rows.Next() {
+		var itemID string
+		var c Comment
+		if err := rows.Scan(&itemID, &c.Name, &c.Body); err != nil {
+			return nil, fmt.Errorf("read comment: %w", err)
+		}
+		comments[itemID] = append(comments[itemID], c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, list := range comments {
+		slices.SortFunc(list, func(a, b Comment) int {
+			return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.Body, b.Body))
+		})
+	}
+	return comments, nil
 }
 
 // VoterRatings returns one voter's own ratings in a poll, by item ID.
@@ -556,7 +752,7 @@ func (s *Store) VoterRatings(ctx context.Context, pollID string, voterHash []byt
 // people rated anything in the poll.
 func (s *Store) Totals(ctx context.Context, pollID string) (map[string]Total, int, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT r.item_id, COUNT(*), AVG(r.score)
+		SELECT r.item_id, COUNT(*), AVG(r.score), AVG(r.score * r.score)
 		FROM ratings r JOIN items i ON i.id = r.item_id
 		WHERE i.poll_id = ?
 		GROUP BY r.item_id`, pollID)
@@ -568,9 +764,12 @@ func (s *Store) Totals(ctx context.Context, pollID string) (map[string]Total, in
 	for rows.Next() {
 		var itemID string
 		var t Total
-		if err := rows.Scan(&itemID, &t.Count, &t.Average); err != nil {
+		var meanSquare float64
+		if err := rows.Scan(&itemID, &t.Count, &t.Average, &meanSquare); err != nil {
 			return nil, 0, fmt.Errorf("read total: %w", err)
 		}
+		// SQLite has no STDDEV. Rounding can make the variance a hair below zero.
+		t.StdDev = math.Sqrt(max(0, meanSquare-t.Average*t.Average))
 		totals[itemID] = t
 	}
 	if err := rows.Err(); err != nil {
@@ -587,4 +786,31 @@ func (s *Store) Totals(ctx context.Context, pollID string) (map[string]Total, in
 		return nil, 0, fmt.Errorf("count voters: %w", err)
 	}
 	return totals, voters, nil
+}
+
+// NamedRatings returns who gave which rating in a named poll, by item ID, sorted
+// by name. An anonymous poll has no names, so it returns nothing for one.
+func (s *Store) NamedRatings(ctx context.Context, pollID string) (map[string][]NamedRating, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT r.item_id, v.name, r.score
+		FROM ratings r
+		JOIN items i ON i.id = r.item_id
+		JOIN polls p ON p.id = i.poll_id
+		JOIN voters v ON v.poll_id = i.poll_id AND v.voter_hash = r.voter_hash
+		WHERE i.poll_id = ? AND p.anonymous = 0
+		ORDER BY v.name, r.score`, pollID)
+	if err != nil {
+		return nil, fmt.Errorf("read named ratings: %w", err)
+	}
+	defer rows.Close()
+	named := make(map[string][]NamedRating)
+	for rows.Next() {
+		var itemID string
+		var nr NamedRating
+		if err := rows.Scan(&itemID, &nr.Name, &nr.Score); err != nil {
+			return nil, fmt.Errorf("read named rating: %w", err)
+		}
+		named[itemID] = append(named[itemID], nr)
+	}
+	return named, rows.Err()
 }

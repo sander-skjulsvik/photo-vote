@@ -16,6 +16,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -429,7 +431,7 @@ func TestLoginRequestIsSafeAndMinimal(t *testing.T) {
 	if q.Get("state") == "" || q.Get("nonce") == "" {
 		t.Error("login is missing state or nonce")
 	}
-	if q.Get("scope") != "openid groups" {
+	if q.Get("scope") != "openid groups name" {
 		t.Errorf("scope = %q, want only what the app needs", q.Get("scope"))
 	}
 }
@@ -998,7 +1000,8 @@ func TestNothingLinksPeopleToRatings(t *testing.T) {
 	hashA := VoterHash(e.secret, pollID, voterA.Sub)
 	hashB := VoterHash(e.secret, pollID, voterB.Sub)
 	subs := []string{owner.Sub, voterA.Sub, voterB.Sub}
-	identifying := append(append([]string{}, subs...), hex.EncodeToString(hashA), hex.EncodeToString(hashB))
+	names := []string{voterA.Label, voterB.Label} // "Owner" is also in "Owner's note"
+	identifying := append(append(append([]string{}, subs...), names...), hex.EncodeToString(hashA), hex.EncodeToString(hashB))
 
 	t.Run("pages", func(t *testing.T) {
 		pages := map[string]string{
@@ -1048,7 +1051,7 @@ func TestNothingLinksPeopleToRatings(t *testing.T) {
 		if !bytes.Contains(disk, []byte(title)) {
 			t.Fatal("test is broken: the poll isn't in the files being searched")
 		}
-		for _, sub := range subs {
+		for _, sub := range append(append([]string{}, subs...), names...) {
 			if bytes.Contains(disk, []byte(sub)) {
 				t.Errorf("%q is written to disk", sub)
 			}
@@ -1327,4 +1330,444 @@ func TestLoginUnavailableWhenProviderIsDown(t *testing.T) {
 	e.idp.Close()
 	wantStatus(t, e.get(newClient(), "/login"), http.StatusServiceUnavailable)
 	wantStatus(t, e.get(newClient(), "/healthz"), http.StatusOK)
+}
+
+// The poll description is written on the manage page, saved by any button
+// there, shown escaped at the top of the poll, and fixed once the poll opens.
+func TestPollDescription(t *testing.T) {
+	e := newEnv(t)
+	p, items := e.poll("Draft", store.StateDraft, 1)
+	o := e.login(owner)
+
+	page := e.get(o, "/admin/polls/"+p.ID).Body
+	for _, field := range []string{`name="settings" value="1" form="notes"`, `name="poll_description" form="notes"`} {
+		if !strings.Contains(page, field) {
+			t.Errorf("the manage page is missing %s", field)
+		}
+	}
+	description := func() string {
+		t.Helper()
+		got, err := e.st.Poll(bg, p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got.Description
+	}
+	form := func(d string) url.Values {
+		return url.Values{settingsMarker: {"1"}, pollDescriptionField: {d}, notePrefix + items[0].ID: {"note"}}
+	}
+
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/notes", form("  first  ")), http.StatusSeeOther)
+	if got := description(); got != "first" {
+		t.Errorf("after saving: %q", got)
+	}
+	// A form without the settings, as from an old page, leaves it alone.
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/notes", url.Values{notePrefix + items[0].ID: {"n"}}), http.StatusSeeOther)
+	if got := description(); got != "first" {
+		t.Errorf("a form without the settings changed the description to %q", got)
+	}
+	res := e.post(o, "/admin/polls/"+p.ID+"/notes", form(strings.Repeat("x", maxPollDescriptionRunes+1)))
+	wantStatus(t, res, http.StatusBadRequest)
+	if got := description(); got != "first" {
+		t.Errorf("a too-long description was saved: %.20q", got)
+	}
+
+	// Uploading saves it too.
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	part, _ := w.CreateFormFile("photos", "new.jpg")
+	part.Write(testimg.JPEG(testimg.Gradient(60, 40, 2)))
+	w.WriteField(settingsMarker, "1")
+	w.WriteField(pollDescriptionField, "from upload")
+	w.Close()
+	wantStatus(t, e.request(o, http.MethodPost, "/admin/polls/"+p.ID+"/photos", &buf, w.FormDataContentType(), nil), http.StatusSeeOther)
+	if got := description(); got != "from upload" {
+		t.Errorf("upload didn't save the description: %q", got)
+	}
+
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/open", form("<script>alert('x')</script> Rate the light & mood")), http.StatusSeeOther)
+	voterPage := e.get(e.login(voterA), "/polls/"+p.ID).Body
+	if !strings.Contains(voterPage, `<p class="poll-description">&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt; Rate the light &amp; mood</p>`) {
+		t.Error("the description isn't shown, escaped, on the voter's page")
+	}
+
+	ownerPage := e.get(o, "/admin/polls/"+p.ID).Body
+	if strings.Contains(ownerPage, `name="poll_description"`) || strings.Contains(ownerPage, `name="settings"`) {
+		t.Error("an open poll's manage page can still edit the settings")
+	}
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/notes", url.Values{settingsMarker: {"1"}, pollDescriptionField: {"changed"}}), http.StatusConflict)
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/close", url.Values{settingsMarker: {"1"}, pollDescriptionField: {"changed"}}), http.StatusConflict)
+	if got := description(); !strings.HasSuffix(got, "light & mood") {
+		t.Errorf("the description changed after opening: %q", got)
+	}
+
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/close", nil), http.StatusSeeOther)
+	if !strings.Contains(e.get(e.login(voterA), "/polls/"+p.ID).Body, `class="poll-description"`) {
+		t.Error("the results page doesn't show the description")
+	}
+}
+
+// A poll is anonymous unless the owner unticks the box while it's a draft.
+// Voters are told which kind it is. In a named poll only the owner sees who
+// gave what; voters never see a name.
+func TestAnonymousSetting(t *testing.T) {
+	e := newEnv(t)
+	p, items := e.poll("Draft", store.StateDraft, 2)
+	o := e.login(owner)
+
+	page := e.get(o, "/admin/polls/"+p.ID).Body
+	if !strings.Contains(page, `name="anonymous" value="1" form="notes" aria-describedby="anonymous-hint" checked`) {
+		t.Error("a new poll's anonymous box isn't ticked")
+	}
+	anonymous := func() bool {
+		t.Helper()
+		got, err := e.st.Poll(bg, p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got.Anonymous
+	}
+	// Buttons that submit the form without the settings leave it alone.
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/notes", url.Values{notePrefix + items[0].ID: {"n"}}), http.StatusSeeOther)
+	if !anonymous() {
+		t.Fatal("a form without the settings made the poll named")
+	}
+	// The box unticked sends nothing, which with the marker means named.
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/notes", url.Values{settingsMarker: {"1"}}), http.StatusSeeOther)
+	if anonymous() {
+		t.Fatal("unticking the box didn't make the poll named")
+	}
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/notes", url.Values{settingsMarker: {"1"}, anonymousField: {"1"}}), http.StatusSeeOther)
+	if !anonymous() {
+		t.Fatal("ticking the box didn't make the poll anonymous again")
+	}
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/open", url.Values{settingsMarker: {"1"}}), http.StatusSeeOther)
+	if anonymous() {
+		t.Fatal("opening didn't save the setting")
+	}
+
+	// Fixed once open.
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/notes", url.Values{settingsMarker: {"1"}, anonymousField: {"1"}}), http.StatusConflict)
+	if anonymous() {
+		t.Error("a named poll became anonymous after opening")
+	}
+	if page := e.get(o, "/admin/polls/"+p.ID).Body; strings.Contains(page, `name="anonymous"`) {
+		t.Error("an open poll's manage page still has the anonymous box")
+	}
+
+	a, b := e.login(voterA), e.login(voterB)
+	if page := e.get(a, "/polls/"+p.ID).Body; !strings.Contains(page, "This poll isn't anonymous.") {
+		t.Error("the voter isn't told the poll is named")
+	}
+	wantStatus(t, e.post(a, "/polls/"+p.ID+"/ratings", rate(items, 5, 2)), http.StatusSeeOther)
+	wantStatus(t, e.post(b, "/polls/"+p.ID+"/ratings", rate(items, 1)), http.StatusSeeOther)
+
+	ownerPage := e.get(o, "/admin/polls/"+p.ID).Body
+	for _, want := range []string{
+		`<span class="voter-name">` + voterA.Label + `</span> <span>5 ★</span>`,
+		`<span class="voter-name">` + voterB.Label + `</span> <span>1 ★</span>`,
+		`<span class="voter-name">` + voterA.Label + `</span> <span>2 ★</span>`,
+	} {
+		if !strings.Contains(ownerPage, want) {
+			t.Errorf("the owner's page doesn't show %s", want)
+		}
+	}
+
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/close", nil), http.StatusSeeOther)
+	for name, page := range map[string]string{
+		"voter A's results": e.get(a, "/polls/"+p.ID).Body,
+		"voter B's results": e.get(b, "/polls/"+p.ID).Body,
+		"voter home":        e.get(a, "/").Body,
+	} {
+		for _, n := range []string{voterA.Label, voterB.Label} {
+			if strings.Contains(page, n) {
+				t.Errorf("%s shows the name %q", name, n)
+			}
+		}
+	}
+	if !strings.Contains(e.get(o, "/admin/polls/"+p.ID).Body, voterA.Label) {
+		t.Error("the owner no longer sees names after close")
+	}
+}
+
+// An anonymous poll is told so, and its owner page lists no names.
+func TestAnonymousPollIsLabelled(t *testing.T) {
+	e := newEnv(t)
+	p, items := e.poll("Open", store.StateOpen, 1)
+	a := e.login(voterA)
+	if page := e.get(a, "/polls/"+p.ID).Body; !strings.Contains(page, "This poll is anonymous.") {
+		t.Error("the voter isn't told the poll is anonymous")
+	}
+	wantStatus(t, e.post(a, "/polls/"+p.ID+"/ratings", rate(items, 4)), http.StatusSeeOther)
+	if page := e.get(e.login(owner), "/admin/polls/"+p.ID).Body; strings.Contains(page, "named-ratings") || strings.Contains(page, voterA.Label) {
+		t.Error("an anonymous poll's owner page lists who rated")
+	}
+}
+
+// The owner can see a draft as voters will, with rating turned off. Voters
+// can't, and the draft still looks missing on the voter routes.
+func TestPreviewShowsTheDraftAsVotersWillSeeIt(t *testing.T) {
+	e := newEnv(t)
+	p, items := e.poll("Draft", store.StateDraft, 2)
+	o := e.login(owner)
+	form := url.Values{
+		settingsMarker:           {"1"},
+		pollDescriptionField:     {"POLL-DESCRIPTION"},
+		notePrefix + items[0].ID: {"PHOTO-NOTE"},
+	}
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/notes", form), http.StatusSeeOther)
+
+	if !strings.Contains(e.get(o, "/admin/polls/"+p.ID).Body, `href="/admin/polls/`+p.ID+`/preview"`) {
+		t.Error("the manage page has no link to the preview")
+	}
+	res := e.get(o, "/admin/polls/"+p.ID+"/preview")
+	wantStatus(t, res, http.StatusOK)
+	for _, want := range []string{
+		"POLL-DESCRIPTION",
+		"PHOTO-NOTE",
+		"This poll isn't anonymous.", // the form above left the box unticked
+		`<fieldset class="stars" disabled>`,
+		"/images/" + items[0].PhotoID,
+		"/images/" + items[1].PhotoID,
+		"<strong>Preview.</strong>",
+	} {
+		if !strings.Contains(res.Body, want) {
+			t.Errorf("the preview doesn't show %q", want)
+		}
+	}
+	if n := strings.Count(res.Body, "<form"); n != strings.Count(res.Body, `<form method="post" action="/logout"`) {
+		t.Error("the preview has a form other than logout, so something on it could change the poll")
+	}
+	wantStatus(t, e.get(o, "/images/"+items[0].PhotoID), http.StatusOK)
+
+	v := e.login(voterA)
+	wantStatus(t, e.get(v, "/admin/polls/"+p.ID+"/preview"), http.StatusForbidden)
+	wantStatus(t, e.get(v, "/polls/"+p.ID), http.StatusNotFound)
+	wantStatus(t, e.get(v, "/images/"+items[0].PhotoID), http.StatusNotFound)
+	wantStatus(t, e.get(o, "/admin/polls/no-such-poll/preview"), http.StatusNotFound)
+}
+
+var photoOnPage = regexp.MustCompile(`<img src="/images/([0-9a-f]+)"[\s\S]*?<h2>Photo (\d+)</h2>`)
+
+// photoOrder lists the photo IDs on a page in the order shown, with the number
+// each is labelled with.
+func photoOrder(page string) (ids []string, numbers map[string]string) {
+	numbers = map[string]string{}
+	for _, m := range photoOnPage.FindAllStringSubmatch(page, -1) {
+		ids = append(ids, m[1])
+		numbers[m[1]] = m[2]
+	}
+	return ids, numbers
+}
+
+// Each voter sees the photos in an order of their own, so no photo is first
+// for everyone. The order stays put across loads and saves, so photos don't
+// move after rating. The owner's pages keep upload order.
+func TestPhotosAreShuffledPerVoter(t *testing.T) {
+	e := newEnv(t)
+	const n = 8 // two voters get the same order once in 40320
+	p, items := e.poll("Open", store.StateOpen, n)
+	var uploadOrder []string
+	for _, it := range items {
+		uploadOrder = append(uploadOrder, it.PhotoID)
+	}
+	a, b, o := e.login(voterA), e.login(voterB), e.login(owner)
+
+	orderA, _ := photoOrder(e.get(a, "/polls/"+p.ID).Body)
+	orderB, _ := photoOrder(e.get(b, "/polls/"+p.ID).Body)
+	if len(orderA) != n || len(orderB) != n {
+		t.Fatalf("test is broken: found %d and %d photos", len(orderA), len(orderB))
+	}
+	if slices.Equal(orderA, orderB) {
+		t.Error("two voters see the same order")
+	}
+	if slices.Equal(orderA, uploadOrder) && slices.Equal(orderB, uploadOrder) {
+		t.Error("voters see upload order")
+	}
+
+	wantStatus(t, e.post(a, "/polls/"+p.ID+"/ratings", rate(items, 5, 4, 3)), http.StatusSeeOther)
+	again, _ := photoOrder(e.get(a, "/polls/"+p.ID+"?saved=1").Body)
+	if !slices.Equal(again, orderA) {
+		t.Error("the photos moved after saving")
+	}
+	relogged, _ := photoOrder(e.get(e.login(voterA), "/polls/"+p.ID).Body)
+	if !slices.Equal(relogged, orderA) {
+		t.Error("the order changed with a new login")
+	}
+
+	if got, _ := photoOrder(e.get(o, "/admin/polls/"+p.ID).Body); !slices.Equal(got, uploadOrder) {
+		t.Error("the manage page isn't in upload order")
+	}
+	if got, _ := photoOrder(e.get(o, "/admin/polls/"+p.ID+"/preview").Body); !slices.Equal(got, uploadOrder) {
+		t.Error("the preview isn't in upload order")
+	}
+
+	// After close, each photo keeps the number the voter knew it by.
+	_, numbersOpen := photoOrder(e.get(a, "/polls/"+p.ID).Body)
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/close", nil), http.StatusSeeOther)
+	_, numbersClosed := photoOrder(e.get(a, "/polls/"+p.ID).Body)
+	for id, num := range numbersOpen {
+		if numbersClosed[id] != num {
+			t.Errorf("photo %s was number %s while open and %s in the results", id, num, numbersClosed[id])
+		}
+	}
+}
+
+// Another poll gets a different order, so one person's order can't be followed
+// across polls either.
+func TestOrderDiffersBetweenPolls(t *testing.T) {
+	secret := []byte("test-only-secret")
+	if orderSeed(secret, "poll-1", "sub") == orderSeed(secret, "poll-2", "sub") {
+		t.Error("two polls give the same seed")
+	}
+	if orderSeed(secret, "poll-1", "sub") == orderSeed(secret, "poll-1", "other") {
+		t.Error("two people give the same seed")
+	}
+	seed := orderSeed(secret, "poll-1", "sub")
+	if bytes.Equal(seed[:], VoterHash(secret, "poll-1", "sub")) {
+		t.Error("the order seed equals the voter hash")
+	}
+}
+
+func comment(items []store.Item, bodies ...string) url.Values {
+	form := url.Values{}
+	for i, body := range bodies {
+		form.Set(commentPrefix+items[i].ID, body)
+	}
+	return form
+}
+
+// A comment is seen only by its writer and the owner: never by other voters,
+// on any page, and never in the logs. In an anonymous poll the owner sees no
+// name.
+func TestCommentsArePrivateToTheWriterAndOwner(t *testing.T) {
+	e := newEnv(t)
+	p, items := e.poll("Open", store.StateOpen, 2)
+	a, b, o := e.login(voterA), e.login(voterB), e.login(owner)
+	const secretA = "A-PRIVATE-COMMENT <b>bold</b>"
+	const secretB = "B-PRIVATE-COMMENT"
+
+	form := comment(items, secretA)
+	form.Set("rating_"+items[0].ID, "4")
+	wantStatus(t, e.post(a, "/polls/"+p.ID+"/ratings", form), http.StatusSeeOther)
+	wantStatus(t, e.post(b, "/polls/"+p.ID+"/ratings", comment(items, "", secretB)), http.StatusSeeOther)
+
+	escapedA := "A-PRIVATE-COMMENT &lt;b&gt;bold&lt;/b&gt;"
+	if page := e.get(a, "/polls/"+p.ID).Body; !strings.Contains(page, ">"+escapedA+"</textarea>") || strings.Contains(page, secretB) {
+		t.Error("voter A doesn't see exactly their own comment, escaped")
+	}
+	if page := e.get(b, "/polls/"+p.ID).Body; strings.Contains(page, "A-PRIVATE") {
+		t.Error("voter B sees voter A's comment while open")
+	}
+	ownerPage := e.get(o, "/admin/polls/"+p.ID).Body
+	if !strings.Contains(ownerPage, `<span class="comment-body">`+escapedA+`</span>`) || !strings.Contains(ownerPage, secretB) {
+		t.Error("the owner doesn't see both comments")
+	}
+	for _, n := range []string{voterA.Label, voterB.Label, `class="voter-name"`} {
+		if strings.Contains(ownerPage, n) {
+			t.Errorf("the owner's page of an anonymous poll shows %q", n)
+		}
+	}
+
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/close", nil), http.StatusSeeOther)
+	resultsA, resultsB := e.get(a, "/polls/"+p.ID).Body, e.get(b, "/polls/"+p.ID).Body
+	if !strings.Contains(resultsA, escapedA) || strings.Contains(resultsA, secretB) {
+		t.Error("voter A's results don't show exactly their own comment")
+	}
+	if strings.Contains(resultsB, "A-PRIVATE") {
+		t.Error("voter B's results show voter A's comment")
+	}
+	// Closed: comments are fixed.
+	wantStatus(t, e.post(a, "/polls/"+p.ID+"/ratings", comment(items, "changed")), http.StatusConflict)
+
+	if logs := e.logs.String(); strings.Contains(logs, "PRIVATE-COMMENT") {
+		t.Error("a comment is in the logs")
+	}
+}
+
+func TestNamedPollShowsWhoWroteEachComment(t *testing.T) {
+	e := newEnv(t)
+	p, items := e.poll("Draft", store.StateDraft, 1)
+	o := e.login(owner)
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/open", url.Values{settingsMarker: {"1"}}), http.StatusSeeOther)
+	a := e.login(voterA)
+	if page := e.get(a, "/polls/"+p.ID).Body; !strings.Contains(page, "Only the owner sees it, with your name.") {
+		t.Error("the comment box in a named poll doesn't say the owner sees the name")
+	}
+	wantStatus(t, e.post(a, "/polls/"+p.ID+"/ratings", comment(items, "looks great")), http.StatusSeeOther)
+	if page := e.get(o, "/admin/polls/"+p.ID).Body; !strings.Contains(page, `<span class="voter-name">`+voterA.Label+`:</span> <span class="comment-body">looks great</span>`) {
+		t.Error("the owner doesn't see who wrote the comment")
+	}
+}
+
+func TestInvalidCommentsAreRefused(t *testing.T) {
+	e := newEnv(t)
+	p, items := e.poll("Open", store.StateOpen, 1)
+	_, other := e.poll("Other", store.StateOpen, 1)
+	a := e.login(voterA)
+	wantStatus(t, e.post(a, "/polls/"+p.ID+"/ratings", comment(items, strings.Repeat("x", maxCommentRunes+1))), http.StatusBadRequest)
+	// Another poll's item in the form is ignored, as with ratings.
+	wantStatus(t, e.post(a, "/polls/"+p.ID+"/ratings", comment(other, "elsewhere")), http.StatusSeeOther)
+	if got, _ := e.st.Comments(bg, p.ID); len(got) != 0 {
+		t.Errorf("comments = %v, want none", got)
+	}
+	if got, _ := e.st.Comments(bg, other[0].PollID); len(got) != 0 {
+		t.Errorf("a comment reached another poll: %v", got)
+	}
+}
+
+// The owner sees the standard deviation from two ratings. Voters see it in the
+// results only from five, since with fewer it gives the scores away.
+func TestStandardDeviationThresholds(t *testing.T) {
+	e := newEnv(t)
+	p, items := e.poll("Open", store.StateOpen, 3)
+	// Photo 1: one rating. Photo 2: four. Photo 3: five.
+	ratings := []map[string]int{
+		{items[0].ID: 3, items[1].ID: 1, items[2].ID: 1},
+		{items[1].ID: 5, items[2].ID: 5},
+		{items[1].ID: 1, items[2].ID: 1},
+		{items[1].ID: 5, items[2].ID: 5},
+		{items[2].ID: 3},
+	}
+	for v, scores := range ratings {
+		if err := e.st.SaveRatings(bg, p.ID, store.Voter{Hash: []byte(fmt.Sprint("voter-", v))}, scores); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stddevOf := func(page, photoID string) string {
+		t.Helper()
+		start := strings.Index(page, `<img src="/images/`+photoID+`"`)
+		if start < 0 {
+			t.Fatalf("photo %s isn't on the page", photoID)
+		}
+		rest := page[start:]
+		if end := strings.Index(rest[1:], `<img src="/images/`); end >= 0 {
+			rest = rest[:end+1]
+		}
+		m := regexp.MustCompile(`standard deviation ([0-9.]+)`).FindStringSubmatch(rest)
+		if m == nil {
+			return ""
+		}
+		return m[1]
+	}
+
+	o := e.login(owner)
+	ownerPage := e.get(o, "/admin/polls/"+p.ID).Body
+	for photo, want := range map[string]string{items[0].PhotoID: "", items[1].PhotoID: "2.0", items[2].PhotoID: "1.8"} {
+		if got := stddevOf(ownerPage, photo); got != want {
+			t.Errorf("owner page: photo %s standard deviation %q, want %q", photo, got, want)
+		}
+	}
+
+	a := e.login(voterA)
+	if strings.Contains(e.get(a, "/polls/"+p.ID).Body, "standard deviation") {
+		t.Error("a voter sees the standard deviation before close")
+	}
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/close", nil), http.StatusSeeOther)
+	results := e.get(a, "/polls/"+p.ID).Body
+	for photo, want := range map[string]string{items[0].PhotoID: "", items[1].PhotoID: "", items[2].PhotoID: "1.8"} {
+		if got := stddevOf(results, photo); got != want {
+			t.Errorf("results: photo %s standard deviation %q, want %q", photo, got, want)
+		}
+	}
 }

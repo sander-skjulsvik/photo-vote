@@ -7,7 +7,10 @@ import (
 	"html/template"
 	"io"
 	"io/fs"
+	"math/rand/v2"
 	"net/http"
+	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,10 +25,20 @@ import (
 const (
 	maxTitleRunes       = 120
 	maxDescriptionRunes = 280
-	maxFileBytes        = 40 << 20
-	maxUploadBytes      = 600 << 20
-	uploadTimeout       = 15 * time.Minute
-	flowCookieAge       = 10 * time.Minute
+	// maxPollDescriptionRunes limits the text at the top of a poll.
+	maxPollDescriptionRunes = 1000
+	maxCommentRunes         = 500
+
+	// Voters see a photo's standard deviation only from this many ratings.
+	// With fewer, it and the average together give the scores away: an
+	// average of 3 and a deviation of 2 from two ratings can only be 1 and 5.
+	minRatingsForVoterStdDev = 5
+	// The owner sees it from two ratings. With one, there is no spread.
+	minRatingsForOwnerStdDev = 2
+	maxFileBytes             = 40 << 20
+	maxUploadBytes           = 600 << 20
+	uploadTimeout            = 15 * time.Minute
+	flowCookieAge            = 10 * time.Minute
 )
 
 // --- Templates ---
@@ -229,17 +242,22 @@ type starOption struct {
 
 type voteItem struct {
 	store.Item
-	Number int
-	Score  int
-	Stars  []starOption
+	Number  int
+	Score   int
+	Comment string
+	Stars   []starOption
 }
 
 type pollData struct {
-	Poll    store.Poll
-	Items   []voteItem
-	Rated   int
-	CanRate bool
-	Saved   bool
+	Poll       store.Poll
+	MaxComment int
+	Items      []voteItem
+	Rated      int
+	CanRate    bool
+	Saved      bool
+	// Preview shows the owner the page as a voter would see it, with rating
+	// turned off.
+	Preview bool
 }
 
 func (s *Server) pollPage(w http.ResponseWriter, r *http.Request) {
@@ -258,18 +276,39 @@ func (s *Server) pollPage(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	scores := map[string]int{}
+	scores, comments := map[string]int{}, map[string]string{}
 	if id.Voter {
-		scores, err = s.store.VoterRatings(r.Context(), p.ID, s.voterHash(p.ID, id))
-		if err != nil {
+		hash := s.voterHash(p.ID, id)
+		if scores, err = s.store.VoterRatings(r.Context(), p.ID, hash); err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		if comments, err = s.store.VoterComments(r.Context(), p.ID, hash); err != nil {
 			s.fail(w, r, err)
 			return
 		}
 	}
 
-	data := pollData{Poll: p, CanRate: id.Voter, Rated: len(scores), Saved: r.URL.Query().Get("saved") == "1"}
+	data := pollData{Poll: p, MaxComment: maxCommentRunes, CanRate: id.Voter, Rated: len(scores), Saved: r.URL.Query().Get("saved") == "1"}
+	data.Items = voteItems(s.personalOrder(p.ID, id, items), scores, comments)
+	s.render(w, r, http.StatusOK, "poll", p.Title, data)
+}
+
+// personalOrder shuffles a poll's photos into the order this person sees them
+// in, so no photo is first for everyone. The order is worked out from a keyed
+// hash rather than stored, and stays the same on every load, so the photos
+// don't move after each save.
+func (s *Server) personalOrder(pollID string, id auth.Identity, items []store.Item) []store.Item {
+	out := slices.Clone(items)
+	rng := rand.New(rand.NewChaCha8(orderSeed(s.cfg.VoterSecret, pollID, id.Sub)))
+	rng.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
+	return out
+}
+
+func voteItems(items []store.Item, scores map[string]int, comments map[string]string) []voteItem {
+	var out []voteItem
 	for n, it := range items {
-		v := voteItem{Item: it, Number: n + 1, Score: scores[it.ID]}
+		v := voteItem{Item: it, Number: n + 1, Score: scores[it.ID], Comment: comments[it.ID]}
 		// Highest first: the stylesheet shows them in reverse, which lets plain
 		// CSS light up every star up to the chosen one.
 		for value := 5; value >= 1; value-- {
@@ -279,17 +318,38 @@ func (s *Server) pollPage(w http.ResponseWriter, r *http.Request) {
 				Checked: v.Score == value,
 			})
 		}
-		data.Items = append(data.Items, v)
+		out = append(out, v)
 	}
-	s.render(w, r, http.StatusOK, "poll", p.Title, data)
+	return out
+}
+
+// adminPreview shows the owner a poll as voters see it while it's open, in any
+// state, so mistakes can be caught before everything is fixed at open. Rating
+// is turned off, and nothing on the page can change the poll.
+func (s *Server) adminPreview(w http.ResponseWriter, r *http.Request) {
+	p, err := s.store.Poll(r.Context(), r.PathValue("id"))
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	items, err := s.store.Items(r.Context(), p.ID)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	data := pollData{Poll: p, MaxComment: maxCommentRunes, Preview: true, Items: voteItems(items, nil, nil)}
+	s.render(w, r, http.StatusOK, "poll", "Preview: "+p.Title, data)
 }
 
 type resultItem struct {
 	store.Item
-	Number  int
-	Count   int
-	Average float64
-	Own     int
+	Number     int
+	Count      int
+	Average    float64
+	StdDev     float64
+	ShowStdDev bool
+	Own        int
+	OwnComment string
 }
 
 type resultsData struct {
@@ -306,18 +366,25 @@ func (s *Server) resultsPage(w http.ResponseWriter, r *http.Request, p store.Pol
 		s.fail(w, r, err)
 		return
 	}
-	own := map[string]int{}
+	own, ownComments := map[string]int{}, map[string]string{}
 	if id.Voter {
-		own, err = s.store.VoterRatings(r.Context(), p.ID, s.voterHash(p.ID, id))
-		if err != nil {
+		hash := s.voterHash(p.ID, id)
+		if own, err = s.store.VoterRatings(r.Context(), p.ID, hash); err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		if ownComments, err = s.store.VoterComments(r.Context(), p.ID, hash); err != nil {
 			s.fail(w, r, err)
 			return
 		}
 	}
 	data := resultsData{Poll: p, Voters: voters, Voter: id.Voter}
-	for n, it := range items {
+	// Numbered as on this person's own poll page.
+	for n, it := range s.personalOrder(p.ID, id, items) {
 		t := totals[it.ID]
-		data.Items = append(data.Items, resultItem{Item: it, Number: n + 1, Count: t.Count, Average: t.Average, Own: own[it.ID]})
+		data.Items = append(data.Items, resultItem{Item: it, Number: n + 1, Count: t.Count, Average: t.Average,
+			StdDev: t.StdDev, ShowStdDev: t.Count >= minRatingsForVoterStdDev,
+			Own: own[it.ID], OwnComment: ownComments[it.ID]})
 	}
 	sort.SliceStable(data.Items, func(i, j int) bool {
 		return data.Items[i].Average > data.Items[j].Average
@@ -370,7 +437,21 @@ func (s *Server) saveRatings(w http.ResponseWriter, r *http.Request) {
 		}
 		scores[it.ID] = score
 	}
-	err = s.store.SaveRatings(r.Context(), p.ID, s.voterHash(p.ID, identityFrom(r)), scores)
+	comments := make(map[string]string, len(items))
+	for _, it := range items {
+		field := commentPrefix + it.ID
+		if !r.PostForm.Has(field) {
+			continue
+		}
+		body := strings.TrimSpace(r.PostForm.Get(field))
+		if !utf8.ValidString(body) || utf8.RuneCountInString(body) > maxCommentRunes {
+			s.renderError(w, r, http.StatusBadRequest, fmt.Sprintf("A comment can have up to %d characters.", maxCommentRunes))
+			return
+		}
+		comments[it.ID] = body
+	}
+	id := identityFrom(r)
+	err = s.store.SaveVotes(r.Context(), p.ID, store.Voter{Hash: s.voterHash(p.ID, id), Name: id.Name}, scores, comments)
 	if errors.Is(err, store.ErrConflict) {
 		s.renderError(w, r, http.StatusConflict, "This poll has closed, so your last changes weren't saved.")
 		return
@@ -381,6 +462,10 @@ func (s *Server) saveRatings(w http.ResponseWriter, r *http.Request) {
 	}
 	http.Redirect(w, r, "/polls/"+p.ID+"?saved=1", http.StatusSeeOther)
 }
+
+// commentPrefix starts the form field name of each comment, as in
+// comment_<item ID>.
+const commentPrefix = "comment_"
 
 func (s *Server) image(w http.ResponseWriter, r *http.Request) {
 	photo, err := s.store.Photo(r.Context(), r.PathValue("id"))
@@ -435,9 +520,15 @@ func (s *Server) adminCreatePoll(w http.ResponseWriter, r *http.Request) {
 
 type adminItem struct {
 	store.Item
-	Number  int
-	Count   int
-	Average float64
+	Number     int
+	Count      int
+	Average    float64
+	StdDev     float64
+	ShowStdDev bool
+	// Named lists who gave what. It's only ever filled in for a named poll.
+	Named []store.NamedRating
+	// Comments carry the writer's name only in a named poll.
+	Comments []store.Comment
 }
 
 type adminPollData struct {
@@ -448,6 +539,7 @@ type adminPollData struct {
 	CanUpload      bool
 	Editable       bool
 	MaxDescription int
+	MaxPollDesc    int
 	Added          int
 	Saved          bool
 	Failures       []string
@@ -469,6 +561,18 @@ func (s *Server) renderAdminPoll(w http.ResponseWriter, r *http.Request, status,
 		s.fail(w, r, err)
 		return
 	}
+	named := map[string][]store.NamedRating{}
+	if !p.Anonymous {
+		if named, err = s.store.NamedRatings(r.Context(), p.ID); err != nil {
+			s.fail(w, r, err)
+			return
+		}
+	}
+	comments, err := s.store.Comments(r.Context(), p.ID)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
 	data := adminPollData{
 		Poll:       p,
 		Voters:     voters,
@@ -477,13 +581,16 @@ func (s *Server) renderAdminPoll(w http.ResponseWriter, r *http.Request, status,
 		// Notes are fixed once voting starts, so every rating sees the same text.
 		Editable:       p.State == store.StateDraft,
 		MaxDescription: maxDescriptionRunes,
+		MaxPollDesc:    maxPollDescriptionRunes,
 		Added:          added,
 		Saved:          saved,
 		Failures:       failures,
 	}
 	for n, it := range items {
 		t := totals[it.ID]
-		data.Items = append(data.Items, adminItem{Item: it, Number: n + 1, Count: t.Count, Average: t.Average})
+		data.Items = append(data.Items, adminItem{Item: it, Number: n + 1, Count: t.Count, Average: t.Average,
+			StdDev: t.StdDev, ShowStdDev: t.Count >= minRatingsForOwnerStdDev,
+			Named: named[it.ID], Comments: comments[it.ID]})
 	}
 	s.render(w, r, status, "admin_poll", p.Title, data)
 }
@@ -529,6 +636,7 @@ func (s *Server) adminUpload(w http.ResponseWriter, r *http.Request) {
 	// well and are saved along with the photos.
 	notes := map[string]string{}
 	notesOK := true
+	settingsFields := url.Values{}
 	for {
 		part, err := reader.NextPart()
 		if errors.Is(err, io.EOF) {
@@ -553,6 +661,16 @@ func (s *Server) adminUpload(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			notes[itemID] = note
+			continue
+		}
+		if field := part.FormName(); name == "" && isSettingsField(field) {
+			data, err := io.ReadAll(io.LimitReader(part, maxPollDescriptionRunes*utf8.UTFMax+1))
+			part.Close()
+			if err != nil {
+				notesOK = false
+				continue
+			}
+			settingsFields.Add(field, string(data))
 			continue
 		}
 		if part.FormName() != "photos" || name == "" {
@@ -595,11 +713,14 @@ func (s *Server) adminUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	settings, settingsErr := draftSettings(settingsFields)
 	switch {
 	case !notesOK:
 		failures = append(failures, fmt.Sprintf("A note was over %d characters, so no notes were saved.", maxDescriptionRunes))
-	case len(notes) > 0:
-		if err := s.store.SetDescriptions(r.Context(), pollID, notes); err != nil {
+	case settingsErr != "":
+		failures = append(failures, settingsErr+" Your notes weren't saved either.")
+	case len(notes) > 0 || settings != nil:
+		if err := s.store.SaveDraft(r.Context(), pollID, settings, notes); err != nil {
 			failures = append(failures, "Your notes couldn't be saved.")
 		}
 	}
@@ -670,11 +791,43 @@ func (s *Server) saveNotes(w http.ResponseWriter, r *http.Request) bool {
 		}
 		notes[itemID] = note
 	}
-	if err := s.store.SetDescriptions(r.Context(), r.PathValue("id"), notes); err != nil {
+	settings, msg := draftSettings(r.PostForm)
+	if msg != "" {
+		s.renderError(w, r, http.StatusBadRequest, msg)
+		return false
+	}
+	if err := s.store.SaveDraft(r.Context(), r.PathValue("id"), settings, notes); err != nil {
 		s.fail(w, r, err)
 		return false
 	}
 	return true
+}
+
+// The poll's settings are in the notes form while it's a draft. settingsMarker
+// says they are: a checkbox that isn't ticked sends nothing, so without the
+// marker a missing field couldn't be told apart from a form that never had it.
+const (
+	settingsMarker       = "settings"
+	pollDescriptionField = "poll_description"
+	anonymousField       = "anonymous"
+)
+
+func isSettingsField(name string) bool {
+	return name == settingsMarker || name == pollDescriptionField || name == anonymousField
+}
+
+// draftSettings reads the poll's settings from the notes form. It returns nil
+// if the form doesn't carry them, as on an open poll, or a message for the
+// owner if they aren't valid.
+func draftSettings(form url.Values) (*store.Settings, string) {
+	if form.Get(settingsMarker) != "1" {
+		return nil, ""
+	}
+	description := strings.TrimSpace(form.Get(pollDescriptionField))
+	if !utf8.ValidString(description) || utf8.RuneCountInString(description) > maxPollDescriptionRunes {
+		return nil, fmt.Sprintf("The poll description can have up to %d characters.", maxPollDescriptionRunes)
+	}
+	return &store.Settings{Description: description, Anonymous: form.Get(anonymousField) == "1"}, ""
 }
 
 func (s *Server) adminSaveNotes(w http.ResponseWriter, r *http.Request) {

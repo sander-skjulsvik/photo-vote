@@ -84,7 +84,7 @@ header.site form { margin: 0; }
 .back a::before { content: "‹" / ""; font-size: 1.6rem; line-height: 1; margin-top: -.15rem; }
 
 /* Buttons: filled for the main action, tinted for the rest. */
-button {
+button, a.button {
   font: inherit;
   font-weight: 600;
   min-height: 44px;
@@ -96,8 +96,11 @@ button {
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
 }
-button:active { opacity: .7; }
-button.secondary { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
+a.button { display: inline-flex; align-items: center; text-decoration: none; }
+button:active, a.button:active { opacity: .7; }
+button:disabled, .stars:disabled { opacity: .45; cursor: not-allowed; }
+.stars:disabled label { cursor: not-allowed; }
+button.secondary, a.button.secondary { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
 button.danger { background: var(--error); color: var(--error-text); }
 button.secondary.danger { background: color-mix(in srgb, var(--error) 12%, transparent); color: var(--error); }
 button.link {
@@ -311,6 +314,16 @@ ul.polls a:hover { text-decoration: none; color: var(--accent); }
   text-transform: uppercase;
   color: var(--accent);
 }
+.anonymity { margin: 0 0 .5rem; }
+.named-ratings { list-style: none; margin: 0; padding: 0; font-size: .9375rem; }
+.named-ratings li { display: flex; justify-content: space-between; gap: 1rem; padding: .25rem 0; border-top: 1px solid var(--line); }
+.voter-name { overflow-wrap: anywhere; }
+.comments h3 { margin: .75rem 0 .25rem; font-size: .9375rem; }
+.comments ul { margin: 0; padding-left: 1.1rem; }
+.comments li { margin: .25rem 0; }
+.comment-body, .own-comment { white-space: pre-line; overflow-wrap: anywhere; }
+.own-comment .note-label { display: block; font-size: .8rem; color: var(--muted); }
+.poll-description { white-space: pre-line; overflow-wrap: anywhere; }
 .hint { margin: 0; font-size: .875rem; color: var(--muted); }
 /* The manage page's notes bar. It sits mid-page, above the delete panel, so it
    stays within the content width, unlike the voter page's .save-bar. */

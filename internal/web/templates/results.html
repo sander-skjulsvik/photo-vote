@@ -1,6 +1,7 @@
 {{define "content"}}
 <p class="back"><a href="/">All polls</a></p>
 <h1>{{.Data.Poll.Title}}</h1>
+{{if .Data.Poll.Description}}<p class="poll-description">{{.Data.Poll.Description}}</p>{{end}}
 <p>This poll has closed. {{people .Data.Voters}} rated at least one photo. The highest average comes first.</p>
 <div class="items">
 {{range .Data.Items}}
@@ -13,9 +14,10 @@
     {{if .Description}}<p class="owner-note"><span class="note-label">Owner's note:</span> {{.Description}}</p>{{end}}
   </div>
   <p class="total">
-    {{if .Count}}<strong>{{average .Average}} ★</strong> average from {{plural .Count "rating"}}{{else}}No ratings{{end}}
+    {{if .Count}}<strong>{{average .Average}} ★</strong> average from {{plural .Count "rating"}}{{if .ShowStdDev}}<span class="stddev">, standard deviation {{average .StdDev}}</span>{{end}}{{else}}No ratings{{end}}
     {{if $.Data.Voter}}{{if .Own}}<br><span class="muted">You gave it {{.Own}} ★</span>{{end}}{{end}}
   </p>
+  {{if $.Data.Voter}}{{if .OwnComment}}<p class="own-comment"><span class="note-label">Your comment, seen only by the owner:</span> {{.OwnComment}}</p>{{end}}{{end}}
 </article>
 {{end}}
 </div>

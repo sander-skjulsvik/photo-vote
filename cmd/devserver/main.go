@@ -163,12 +163,13 @@ func seed(st *store.Store) error {
 	if err := st.SetState(ctx, closed.ID, store.StateDraft, store.StateOpen); err != nil {
 		return err
 	}
-	for v, scores := range [][]int{{5, 3, 1, 0}, {4, 2, 0, 0}, {5, 4, 2, 0}} {
+	// Photo 1 has enough ratings for voters to see its standard deviation.
+	for v, scores := range [][]int{{5, 3, 1, 0}, {4, 2, 0, 0}, {5, 4, 2, 0}, {3, 0, 0, 0}, {2, 5, 0, 0}, {4, 0, 0, 1}} {
 		ratings := map[string]int{}
 		for i, score := range scores {
 			ratings[items[i].ID] = score
 		}
-		if err := st.SaveRatings(ctx, closed.ID, []byte(fmt.Sprintf("seed-%d", v)), ratings); err != nil {
+		if err := st.SaveRatings(ctx, closed.ID, store.Voter{Hash: []byte(fmt.Sprintf("seed-%d", v))}, ratings); err != nil {
 			return err
 		}
 	}
