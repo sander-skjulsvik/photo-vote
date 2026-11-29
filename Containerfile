@@ -1,5 +1,5 @@
 # Keep in sync with go.mod. CI passes it with --build-arg GO_VERSION=...
-ARG GO_VERSION=1.27.3
+ARG GO_VERSION=1.27.4
 FROM docker.io/library/golang:${GO_VERSION} AS build
 WORKDIR /app
 COPY go.mod go.sum ./
