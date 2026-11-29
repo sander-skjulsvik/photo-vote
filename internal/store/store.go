@@ -367,15 +367,15 @@ func (s *Store) Items(ctx context.Context, pollID string) ([]Item, error) {
 	return items, rows.Err()
 }
 
-// SetDescription changes an item's description. Closed polls can't change,
-// because the results were given against the old text.
+// SetDescription changes an item's description. Only drafts can change, so
+// every rating is given against the same text.
 func (s *Store) SetDescription(ctx context.Context, itemID, description string) (pollID string, err error) {
 	err = s.inTx(ctx, func(tx *sql.Tx) error {
 		var state State
 		if err := itemPoll(ctx, tx, itemID, &pollID, &state); err != nil {
 			return err
 		}
-		if state == StateClosed {
+		if state != StateDraft {
 			return ErrConflict
 		}
 		_, err := tx.ExecContext(ctx, `UPDATE items SET description = ? WHERE id = ?`, description, itemID)
@@ -388,20 +388,20 @@ func (s *Store) SetDescription(ctx context.Context, itemID, description string) 
 }
 
 // SetDescriptions changes several items' descriptions in one transaction,
-// keyed by item ID. Either all of them change or none do. Closed polls can't
+// keyed by item ID. Every item must belong to pollID, or nothing changes and it
+// returns ErrNotFound. Either all of them change or none do. Only drafts can
 // change.
-func (s *Store) SetDescriptions(ctx context.Context, descriptions map[string]string) error {
+func (s *Store) SetDescriptions(ctx context.Context, pollID string, descriptions map[string]string) error {
 	if len(descriptions) == 0 {
 		return nil
 	}
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		for itemID, description := range descriptions {
-			var pollID string
-			var state State
-			if err := itemPoll(ctx, tx, itemID, &pollID, &state); err != nil {
+			state, err := pollItemState(ctx, tx, pollID, itemID)
+			if err != nil {
 				return err
 			}
-			if state == StateClosed {
+			if state != StateDraft {
 				return ErrConflict
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE items SET description = ? WHERE id = ?`, description, itemID); err != nil {
@@ -416,24 +416,38 @@ func (s *Store) SetDescriptions(ctx context.Context, descriptions map[string]str
 	return nil
 }
 
-// DeleteItem removes an item and its photo. The poll must still be a draft, so
-// a photo can't disappear after people have started rating.
-func (s *Store) DeleteItem(ctx context.Context, itemID string) (pollID string, err error) {
-	err = s.inTx(ctx, func(tx *sql.Tx) error {
-		var state State
-		if err := itemPoll(ctx, tx, itemID, &pollID, &state); err != nil {
+// DeleteItem removes an item of pollID and its photo. The poll must still be a
+// draft, so a photo can't disappear after people have started rating.
+func (s *Store) DeleteItem(ctx context.Context, pollID, itemID string) error {
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		state, err := pollItemState(ctx, tx, pollID, itemID)
+		if err != nil {
 			return err
 		}
 		if state != StateDraft {
 			return ErrConflict
 		}
-		_, err := tx.ExecContext(ctx, `DELETE FROM items WHERE id = ?`, itemID)
+		_, err = tx.ExecContext(ctx, `DELETE FROM items WHERE id = ?`, itemID)
 		return err
 	})
 	if err != nil {
-		return "", fmt.Errorf("delete item: %w", err)
+		return fmt.Errorf("delete item: %w", err)
 	}
-	return pollID, nil
+	return nil
+}
+
+// pollItemState returns the state of pollID, or ErrNotFound if itemID isn't one
+// of its items.
+func pollItemState(ctx context.Context, tx *sql.Tx, pollID, itemID string) (State, error) {
+	var state State
+	err := tx.QueryRowContext(ctx, `
+		SELECT p.state FROM items i JOIN polls p ON p.id = i.poll_id
+		WHERE i.id = ? AND i.poll_id = ?`, itemID, pollID,
+	).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return state, err
 }
 
 func itemPoll(ctx context.Context, tx *sql.Tx, itemID string, pollID *string, state *State) error {

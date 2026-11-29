@@ -101,8 +101,7 @@ func (s *Server) routes() []route {
 		{pattern: "POST /admin/polls/{id}/close", access: accessOwner, handler: s.adminSetState(store.StateOpen, store.StateClosed)},
 		{pattern: "POST /admin/polls/{id}/reopen", access: accessOwner, handler: s.adminSetState(store.StateClosed, store.StateOpen)},
 		{pattern: "POST /admin/polls/{id}/delete", access: accessOwner, handler: s.adminDeletePoll},
-
-		{pattern: "POST /admin/items/{id}/delete", access: accessOwner, handler: s.adminDeleteItem},
+		{pattern: "POST /admin/polls/{id}/items/{item}/delete", access: accessOwner, handler: s.adminDeleteItem},
 	}
 }
 

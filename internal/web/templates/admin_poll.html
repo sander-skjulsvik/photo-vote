@@ -57,7 +57,7 @@
   <p class="owner-note"><span class="note-label">Owner's note:</span> {{.Description}}</p>
   {{end}}
   {{if $.Data.CanUpload}}
-  <button form="notes" formaction="/admin/items/{{.ID}}/delete" class="secondary danger">Remove photo</button>
+  <button form="notes" formaction="/admin/polls/{{$.Data.Poll.ID}}/items/{{.ID}}/delete" class="secondary danger">Remove photo</button>
   {{end}}
 </article>
 {{end}}

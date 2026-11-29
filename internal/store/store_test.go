@@ -140,31 +140,35 @@ func TestPhotosOnlyChangeInDraft(t *testing.T) {
 	if _, err := s.AddPhoto(ctx, p.ID, Photo{JPEG: []byte("x")}); !errors.Is(err, ErrConflict) {
 		t.Errorf("adding to an open poll: err = %v, want ErrConflict", err)
 	}
-	if _, err := s.DeleteItem(ctx, items[0].ID); !errors.Is(err, ErrConflict) {
+	if err := s.DeleteItem(ctx, p.ID, items[0].ID); !errors.Is(err, ErrConflict) {
 		t.Errorf("deleting from an open poll: err = %v, want ErrConflict", err)
 	}
 }
 
-func TestDescriptionLockedOnceClosed(t *testing.T) {
+// Notes are fixed once voting starts, so every rating is given against the
+// same text.
+func TestDescriptionLockedOnceOpen(t *testing.T) {
 	s, _ := open(t)
-	open, openItems := pollWithItems(t, s, StateOpen, 1)
-	if _, err := s.SetDescription(ctx, openItems[0].ID, "fixed a typo"); err != nil {
-		t.Errorf("open poll: %v", err)
+	draft, draftItems := pollWithItems(t, s, StateDraft, 1)
+	if _, err := s.SetDescription(ctx, draftItems[0].ID, "fixed a typo"); err != nil {
+		t.Errorf("draft: %v", err)
 	}
-	got, _ := s.Items(ctx, open.ID)
+	got, _ := s.Items(ctx, draft.ID)
 	if got[0].Description != "fixed a typo" {
 		t.Errorf("description = %q", got[0].Description)
 	}
-	_, closedItems := pollWithItems(t, s, StateClosed, 1)
-	if _, err := s.SetDescription(ctx, closedItems[0].ID, "new"); !errors.Is(err, ErrConflict) {
-		t.Errorf("closed poll: err = %v, want ErrConflict", err)
+	for _, state := range []State{StateOpen, StateClosed} {
+		_, items := pollWithItems(t, s, state, 1)
+		if _, err := s.SetDescription(ctx, items[0].ID, "new"); !errors.Is(err, ErrConflict) {
+			t.Errorf("%s poll: err = %v, want ErrConflict", state, err)
+		}
 	}
 }
 
 func TestSetDescriptionsIsAllOrNothing(t *testing.T) {
 	s, _ := open(t)
 	p, items := pollWithItems(t, s, StateDraft, 2)
-	if err := s.SetDescriptions(ctx, map[string]string{items[0].ID: "first", items[1].ID: "second"}); err != nil {
+	if err := s.SetDescriptions(ctx, p.ID, map[string]string{items[0].ID: "first", items[1].ID: "second"}); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := s.Items(ctx, p.ID)
@@ -172,18 +176,47 @@ func TestSetDescriptionsIsAllOrNothing(t *testing.T) {
 		t.Errorf("descriptions = %q, %q", got[0].Description, got[1].Description)
 	}
 
-	_, closedItems := pollWithItems(t, s, StateClosed, 1)
-	err := s.SetDescriptions(ctx, map[string]string{items[0].ID: "changed", closedItems[0].ID: "new"})
-	if !errors.Is(err, ErrConflict) {
-		t.Errorf("with a closed poll's item: err = %v, want ErrConflict", err)
-	}
-	err = s.SetDescriptions(ctx, map[string]string{items[0].ID: "changed", "no-such-item": "new"})
+	err := s.SetDescriptions(ctx, p.ID, map[string]string{items[0].ID: "changed", "no-such-item": "new"})
 	if !errors.Is(err, ErrNotFound) {
 		t.Errorf("with an unknown item: err = %v, want ErrNotFound", err)
 	}
 	got, _ = s.Items(ctx, p.ID)
 	if got[0].Description != "first" {
 		t.Errorf("a failed save still changed a description to %q", got[0].Description)
+	}
+}
+
+func TestSetDescriptionsLockedOnceOpen(t *testing.T) {
+	s, _ := open(t)
+	for _, state := range []State{StateOpen, StateClosed} {
+		p, items := pollWithItems(t, s, state, 1)
+		if err := s.SetDescriptions(ctx, p.ID, map[string]string{items[0].ID: "new"}); !errors.Is(err, ErrConflict) {
+			t.Errorf("%s poll: err = %v, want ErrConflict", state, err)
+		}
+	}
+}
+
+// An item can only be changed through its own poll, even by the owner.
+func TestItemsOnlyChangeThroughTheirOwnPoll(t *testing.T) {
+	s, _ := open(t)
+	a, aItems := pollWithItems(t, s, StateDraft, 1)
+	b, bItems := pollWithItems(t, s, StateDraft, 1)
+
+	err := s.SetDescriptions(ctx, a.ID, map[string]string{aItems[0].ID: "a", bItems[0].ID: "b"})
+	if !errors.Is(err, ErrNotFound) {
+		t.Errorf("note for another poll's item: err = %v, want ErrNotFound", err)
+	}
+	for _, p := range []Poll{a, b} {
+		if got, _ := s.Items(ctx, p.ID); got[0].Description != "" {
+			t.Errorf("a refused save changed a note in %s to %q", p.ID, got[0].Description)
+		}
+	}
+
+	if err := s.DeleteItem(ctx, a.ID, bItems[0].ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("deleting another poll's item: err = %v, want ErrNotFound", err)
+	}
+	if got, _ := s.Items(ctx, b.ID); len(got) != 1 {
+		t.Errorf("the other poll has %d items, want 1", len(got))
 	}
 }
 
