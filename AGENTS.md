@@ -28,7 +28,14 @@ This also applies to code comments, test data, examples, logs pasted into issues
 
 ## What this is
 
-A small website where one owner uploads photos and chosen people rate them from 1 to 5 stars. Login uses OIDC. It's pure Go and server-rendered HTML with plain CSS, and has no JavaScript and no frontend build step. Please keep it that way, and raise it first if you think something needs more.
+A small website where one owner uploads photos and chosen people rate them from 1 to 5 stars. Login uses OIDC. It's pure Go and server-rendered HTML with plain CSS, and has no frontend build step.
+
+JavaScript is allowed for comforts such as the photo viewer, under these rules:
+
+- **Every page works without it.** Forms submit, and photos are links to the full image. Scripts only add to that.
+- **Plain files in `internal/web/static/`**, served by the app. No build step, no npm packages, no third-party code and no CDNs. Raise it first if you think something needs one.
+- **No inline scripts or event handler attributes.** The CSP allows scripts only from the app's own files (`script-src 'self'`), and tests check it.
+- **Scripts never send data anywhere.** Saving still goes through the server's forms.
 
 ## Rules the code must keep
 

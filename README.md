@@ -3,7 +3,7 @@
 A small self-hosted website for getting honest opinions on photos. One owner uploads photos, and people they've chosen log in and rate each photo from 1 to 5 stars.
 
 - **Login through your OIDC provider.** There are no accounts in the app and no sign-up. Two groups decide who can vote and who owns the site.
-- **Pure Go and server-rendered HTML.** No JavaScript, no frontend build step, and one small binary with SQLite built in.
+- **Pure Go and server-rendered HTML.** No frontend build step, and one small binary with SQLite built in. A small script adds a photo viewer with zoom, and every page works without it.
 - **Photos are cleaned on upload.** Every image is decoded, resized and re-encoded, which removes metadata such as GPS location.
 - **Results show only averages and counts.** Voters see them when a poll closes, and the owner can see them while it's open.
 

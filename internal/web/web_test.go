@@ -283,7 +283,7 @@ func fill(pattern, pollID, itemID, photoID string) (method, path string) {
 func TestOnlyExpectedRoutesArePublic(t *testing.T) {
 	e := newEnv(t)
 	want := map[string]bool{
-		"GET /healthz": true, "GET /static/style.css": true, "GET /login": true,
+		"GET /healthz": true, "GET /static/style.css": true, "GET /static/viewer.js": true, "GET /login": true,
 		"GET /auth/callback": true, "POST /logout": true, "GET /signed-out": true,
 	}
 	for _, rt := range e.app.routeList {
@@ -709,7 +709,7 @@ func TestDescriptionsAreShownAndEscaped(t *testing.T) {
 	if !strings.Contains(page, "Owner's note:") {
 		t.Error("the description isn't marked as the owner's note on the voter's page")
 	}
-	if strings.Contains(page, "<script") {
+	if strings.Contains(page, "<script>alert") {
 		t.Error("a script tag got through unescaped")
 	}
 }
@@ -824,6 +824,25 @@ func TestUploadSavesNotes(t *testing.T) {
 	wantStatus(t, res, http.StatusUnprocessableEntity)
 	if got := descriptions(); len(got) != 4 || got[0] != "changed" || got[1] != "second" {
 		t.Errorf("a too-long note still saved some notes: %q", got)
+	}
+}
+
+// Photos open full size in a new tab, so unsaved ratings and notes stay put.
+func TestPhotosOpenFullSizeInANewTab(t *testing.T) {
+	e := newEnv(t)
+	open, openItems := e.poll("Open", store.StateOpen, 1)
+	closed, closedItems := e.poll("Closed", store.StateClosed, 1)
+	pages := []struct {
+		name, body, photoID string
+	}{
+		{"voting page", e.get(e.login(voterA), "/polls/"+open.ID).Body, openItems[0].PhotoID},
+		{"results page", e.get(e.login(voterA), "/polls/"+closed.ID).Body, closedItems[0].PhotoID},
+		{"manage page", e.get(e.login(owner), "/admin/polls/"+open.ID).Body, openItems[0].PhotoID},
+	}
+	for _, p := range pages {
+		if !strings.Contains(p.body, `href="/images/`+p.photoID+`" target="_blank" rel="noopener"`) {
+			t.Errorf("the %s doesn't link the photo to its full size in a new tab", p.name)
+		}
 	}
 }
 
@@ -1078,7 +1097,7 @@ func TestUploadKeepsGoodFilesAndExplainsBadOnes(t *testing.T) {
 	if len(items) != 2 {
 		t.Errorf("%d items, want the 2 good files", len(items))
 	}
-	if strings.Contains(r.Body, "<script") {
+	if strings.Contains(r.Body, "<script>alert") {
 		t.Error("a filename was shown unescaped")
 	}
 	if !strings.Contains(r.Body, "isn&#39;t a JPEG or PNG") {
@@ -1186,7 +1205,9 @@ func TestSecurityHeaders(t *testing.T) {
 	for _, path := range []string{"/", "/polls/" + p.ID, "/images/" + items[0].PhotoID, "/nope", "/healthz", "/static/style.css"} {
 		h := e.get(voter, path).Header
 		csp := h.Get("Content-Security-Policy")
-		if !strings.Contains(csp, "default-src 'none'") || strings.Contains(csp, "unsafe") || strings.Contains(csp, "script-src") {
+		// Scripts may only come from the app's own files: no inline code, no
+		// eval and no other hosts.
+		if !strings.Contains(csp, "default-src 'none'") || strings.Contains(csp, "unsafe") || !strings.Contains(csp, "script-src 'self';") {
 			t.Errorf("%s: CSP = %q", path, csp)
 		}
 		if !strings.Contains(csp, "form-action 'self' "+e.idp.URL) {
@@ -1201,7 +1222,9 @@ func TestSecurityHeaders(t *testing.T) {
 	}
 }
 
-func TestNoScriptsOnAnyPage(t *testing.T) {
+// The only script is the app's own viewer, loaded from a file. There's no
+// inline code, which the CSP would block anyway.
+func TestOnlyTheViewerScriptOnAnyPage(t *testing.T) {
 	e := newEnv(t)
 	p, _ := e.poll("Open", store.StateOpen, 1)
 	closed, _ := e.poll("Closed", store.StateClosed, 1)
@@ -1216,10 +1239,16 @@ func TestNoScriptsOnAnyPage(t *testing.T) {
 		e.get(o, "/admin/polls/"+p.ID).Body,
 		e.get(v, "/nope").Body,
 	}
+	const viewer = `<script src="/static/viewer.js" defer></script>`
 	for _, page := range pages {
-		if strings.Contains(page, "<script") || strings.Contains(page, "onclick") {
-			t.Errorf("found a script: %.200s", page)
+		if strings.Count(page, "<script") != 1 || strings.Count(page, viewer) != 1 || strings.Contains(page, "onclick") {
+			t.Errorf("found a script other than the viewer: %.200s", page)
 		}
+	}
+	js := e.get(v, "/static/viewer.js")
+	wantStatus(t, js, http.StatusOK)
+	if ct := js.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/javascript") {
+		t.Errorf("viewer.js has Content-Type %q", ct)
 	}
 }
 

@@ -107,15 +107,19 @@ func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
 	io.WriteString(w, "ok\n")
 }
 
-func (s *Server) stylesheet(w http.ResponseWriter, _ *http.Request) {
-	data, err := fs.ReadFile(assets, "static/style.css")
-	if err != nil {
-		http.Error(w, "missing", http.StatusNotFound)
-		return
+// staticFile serves one embedded file. The files hold nothing private, so
+// they're public and can be cached.
+func staticFile(name, contentType string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		data, err := fs.ReadFile(assets, name)
+		if err != nil {
+			http.Error(w, "missing", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+		w.Write(data)
 	}
-	w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	w.Header().Set("Cache-Control", "public, max-age=3600")
-	w.Write(data)
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {

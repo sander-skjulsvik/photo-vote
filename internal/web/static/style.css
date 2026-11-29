@@ -210,3 +210,77 @@ ul.polls li { padding: .6rem 0; border-bottom: 1px solid var(--line); }
   background: var(--bg);
   border-top: 1px solid var(--line);
 }
+
+/* Photos open full size in a new tab, where the browser's own viewer does the
+   zooming. A new tab keeps unsaved ratings and notes on this page. */
+.item > .photo-link { display: block; margin: 0; cursor: zoom-in; }
+.photo-link:focus-visible { outline-offset: -3px; }
+
+/* The photo viewer, from viewer.js. It's dark in both themes, like most
+   photo viewers, so the photo stands out. */
+html.viewer-open { overflow: hidden; }
+.viewer {
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: #0b0b0a;
+  color: #f2f2ee;
+  overflow: hidden;
+}
+.viewer::backdrop { background: rgb(0 0 0 / .6); }
+.viewer-stage {
+  position: absolute;
+  inset: 0 0 4.5rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  touch-action: none;
+  cursor: zoom-in;
+}
+.viewer.zoomed .viewer-stage { cursor: grab; }
+.viewer.zoomed .viewer-stage:active { cursor: grabbing; }
+.viewer-stage img {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  transform-origin: center;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.viewer-caption {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  min-height: 4.5rem;
+  max-height: 30vh;
+  overflow-y: auto;
+  padding: .6rem 1rem;
+  text-align: center;
+  font-size: .95rem;
+}
+.viewer-caption p { max-width: 40rem; margin: .25rem auto 0; color: #c9c9c1; }
+.viewer button {
+  position: absolute;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 .6rem;
+  border: 1px solid rgb(255 255 255 / .35);
+  border-radius: 999px;
+  background: rgb(0 0 0 / .55);
+  color: #fff;
+  font-size: 1.6rem;
+  line-height: 1;
+}
+.viewer button:hover { background: rgb(0 0 0 / .8); }
+.viewer button:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+.viewer-close { top: .75rem; right: .75rem; }
+.viewer-prev, .viewer-next { top: calc(50% - 2.25rem); transform: translateY(-50%); }
+.viewer-prev { left: .75rem; }
+.viewer-next { right: .75rem; }

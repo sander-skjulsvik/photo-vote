@@ -4,7 +4,9 @@
 <div class="items">
 {{range .Data.Items}}
 <article class="item">
-  <img src="/images/{{.PhotoID}}" width="{{.Width}}" height="{{.Height}}" loading="lazy" alt="Photo {{.Number}}">
+  <a class="photo-link" href="/images/{{.PhotoID}}" target="_blank" rel="noopener" aria-label="Open photo {{.Number}} full size in a new tab">
+    <img src="/images/{{.PhotoID}}" width="{{.Width}}" height="{{.Height}}" loading="lazy" alt="">
+  </a>
   <div class="caption">
     <h2>Photo {{.Number}}</h2>
     {{if .Description}}<p class="owner-note"><span class="note-label">Owner's note:</span> {{.Description}}</p>{{end}}

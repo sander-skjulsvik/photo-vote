@@ -21,7 +21,7 @@ import (
 	"github.com/sander-skjulsvik/photo-vote/internal/store"
 )
 
-//go:embed templates/*.html static/style.css
+//go:embed templates/*.html static/style.css static/viewer.js
 var assets embed.FS
 
 const (
@@ -80,7 +80,8 @@ type route struct {
 func (s *Server) routes() []route {
 	return []route{
 		{pattern: "GET /healthz", access: accessPublic, handler: s.healthz},
-		{pattern: "GET /static/style.css", access: accessPublic, handler: s.stylesheet},
+		{pattern: "GET /static/style.css", access: accessPublic, handler: staticFile("static/style.css", "text/css; charset=utf-8")},
+		{pattern: "GET /static/viewer.js", access: accessPublic, handler: staticFile("static/viewer.js", "text/javascript; charset=utf-8")},
 		{pattern: "GET /login", access: accessPublic, handler: s.login},
 		{pattern: "GET /auth/callback", access: accessPublic, handler: s.callback},
 		{pattern: "POST /logout", access: accessPublic, handler: s.logout},
@@ -131,9 +132,10 @@ func New(cfg Config, st *store.Store, am *auth.Manager) (*Server, error) {
 		secure:  base.Scheme == "https",
 		uploads: make(chan struct{}, 1),
 	}
-	// No scripts at all. form-action needs the issuer, because browsers also
-	// apply it to the redirect after logging out.
-	s.csp = "default-src 'none'; img-src 'self'; style-src 'self'; " +
+	// Scripts only from the app's own files, never inline, so injected markup
+	// can't run code. form-action needs the issuer, because browsers also apply
+	// it to the redirect after logging out.
+	s.csp = "default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; " +
 		"form-action 'self' " + issuer.Scheme + "://" + issuer.Host + "; " +
 		"base-uri 'none'; frame-ancestors 'none'"
 
