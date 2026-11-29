@@ -14,6 +14,7 @@ import (
 	stddraw "image/draw"
 	"image/jpeg"
 	_ "image/png" // registers PNG with image.Decode
+	"runtime"
 
 	"golang.org/x/image/draw"
 )
@@ -26,6 +27,11 @@ const (
 	// dimensions costs nothing. It allows full-size images from high-resolution
 	// cameras.
 	MaxPixels = 64_000_000
+	// MaxDecodedBytes bounds the memory the decoded image may take, worked out
+	// from the header before decoding. Pixels alone aren't enough: a 16-bit PNG
+	// takes twice the memory per pixel of an 8-bit one. Together with the
+	// two-step resize, this keeps an upload well inside a 512 MiB container.
+	MaxDecodedBytes = 192 << 20
 
 	jpegQuality = 85
 )
@@ -53,18 +59,21 @@ func Process(data []byte) (Result, error) {
 	if cfg.Width <= 0 || cfg.Height <= 0 {
 		return Result{}, ErrUnsupported
 	}
-	if int64(cfg.Width)*int64(cfg.Height) > MaxPixels {
+	pixels := int64(cfg.Width) * int64(cfg.Height)
+	if pixels > MaxPixels || pixels*bytesPerPixel(cfg.ColorModel) > MaxDecodedBytes {
 		return Result{}, ErrTooLarge
+	}
+
+	// Read before decoding, so nothing needs data afterwards and the garbage
+	// collector can free it while the image is resized.
+	orientation := 1
+	if format == "jpeg" {
+		orientation = jpegOrientation(data)
 	}
 
 	src, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		return Result{}, fmt.Errorf("decode image: %w", err)
-	}
-
-	orientation := 1
-	if format == "jpeg" {
-		orientation = jpegOrientation(data)
 	}
 	out := orient(resize(src), orientation)
 
@@ -76,19 +85,64 @@ func Process(data []byte) (Result, error) {
 	return Result{JPEG: buf.Bytes(), Width: b.Dx(), Height: b.Dy()}, nil
 }
 
+// bytesPerPixel is how much memory image.Decode uses per pixel for a color
+// model, rounded up: a JPEG counts as 4:4:4, which is the worst case.
+func bytesPerPixel(m color.Model) int64 {
+	switch m {
+	case color.GrayModel:
+		return 1
+	case color.Gray16Model:
+		return 2
+	case color.YCbCrModel:
+		return 3
+	case color.RGBAModel, color.NRGBAModel, color.CMYKModel:
+		return 4
+	}
+	if _, ok := m.(color.Palette); ok {
+		return 1
+	}
+	return 8 // RGBA64, NRGBA64 and anything unexpected
+}
+
 // resize copies src to a new image no longer than MaxLongEdge on its long side.
 // Transparency is flattened onto white, since JPEG has no alpha.
+//
+// CatmullRom allocates 32 bytes for every destination column times source row,
+// which for a 48 MP photo is over 300 MB. So a large image is first shrunk to
+// at most twice the target with a bilinear pass, which needs no extra memory,
+// and CatmullRom, which smooths properly when shrinking, does the last step.
 func resize(src image.Image) *image.RGBA {
-	b := src.Bounds()
-	w, h := b.Dx(), b.Dy()
-	if long := max(w, h); long > MaxLongEdge {
-		w = max(1, w*MaxLongEdge/long)
-		h = max(1, h*MaxLongEdge/long)
+	w, h := fit(src.Bounds(), MaxLongEdge)
+	if long := max(src.Bounds().Dx(), src.Bounds().Dy()); long > 2*MaxLongEdge {
+		mw, mh := fit(src.Bounds(), 2*MaxLongEdge)
+		mid := whiteRGBA(mw, mh)
+		draw.ApproxBiLinear.Scale(mid, mid.Bounds(), src, src.Bounds(), draw.Over, nil)
+		// Free the full-size image before CatmullRom allocates. Left to itself,
+		// the collector may not run in between, and both would be in memory at
+		// once. Uploads run one at a time, so the cost is small.
+		src = mid
+		runtime.GC()
 	}
-	dst := image.NewRGBA(image.Rect(0, 0, w, h))
-	stddraw.Draw(dst, dst.Bounds(), image.NewUniform(color.White), image.Point{}, stddraw.Src)
-	draw.CatmullRom.Scale(dst, dst.Bounds(), src, b, draw.Over, nil)
+	dst := whiteRGBA(w, h)
+	draw.CatmullRom.Scale(dst, dst.Bounds(), src, src.Bounds(), draw.Over, nil)
 	return dst
+}
+
+// fit returns the size of b scaled down, if needed, so its long side is at most
+// limit.
+func fit(b image.Rectangle, limit int) (w, h int) {
+	w, h = b.Dx(), b.Dy()
+	if long := max(w, h); long > limit {
+		w = max(1, w*limit/long)
+		h = max(1, h*limit/long)
+	}
+	return w, h
+}
+
+func whiteRGBA(w, h int) *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	stddraw.Draw(img, img.Bounds(), image.NewUniform(color.White), image.Point{}, stddraw.Src)
+	return img
 }
 
 // orient applies an EXIF orientation (1 to 8). The tag has to be applied here

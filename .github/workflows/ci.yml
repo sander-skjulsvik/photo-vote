@@ -22,6 +22,9 @@ jobs:
       - run: go vet ./...
       - name: Test with the race detector
         run: go test -race ./...
+      # Skipped under -race, which distorts memory use and is far too slow here.
+      - name: Check uploads stay within memory
+        run: go test -run TestLargestAllowedImagesStayWithinMemory ./internal/imaging
       - name: Check dependencies for known vulnerabilities
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
