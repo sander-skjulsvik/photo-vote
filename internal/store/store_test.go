@@ -161,6 +161,32 @@ func TestDescriptionLockedOnceClosed(t *testing.T) {
 	}
 }
 
+func TestSetDescriptionsIsAllOrNothing(t *testing.T) {
+	s, _ := open(t)
+	p, items := pollWithItems(t, s, StateDraft, 2)
+	if err := s.SetDescriptions(ctx, map[string]string{items[0].ID: "first", items[1].ID: "second"}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.Items(ctx, p.ID)
+	if got[0].Description != "first" || got[1].Description != "second" {
+		t.Errorf("descriptions = %q, %q", got[0].Description, got[1].Description)
+	}
+
+	_, closedItems := pollWithItems(t, s, StateClosed, 1)
+	err := s.SetDescriptions(ctx, map[string]string{items[0].ID: "changed", closedItems[0].ID: "new"})
+	if !errors.Is(err, ErrConflict) {
+		t.Errorf("with a closed poll's item: err = %v, want ErrConflict", err)
+	}
+	err = s.SetDescriptions(ctx, map[string]string{items[0].ID: "changed", "no-such-item": "new"})
+	if !errors.Is(err, ErrNotFound) {
+		t.Errorf("with an unknown item: err = %v, want ErrNotFound", err)
+	}
+	got, _ = s.Items(ctx, p.ID)
+	if got[0].Description != "first" {
+		t.Errorf("a failed save still changed a description to %q", got[0].Description)
+	}
+}
+
 func TestLimits(t *testing.T) {
 	s, _ := open(t)
 	p, _ := pollWithItems(t, s, StateDraft, 3)

@@ -698,8 +698,8 @@ func TestDescriptionsAreShownAndEscaped(t *testing.T) {
 	e := newEnv(t)
 	p, items := e.poll("<script>alert('title')</script>", store.StateDraft, 1)
 	o := e.login(owner)
-	form := url.Values{"description": {"<script>alert('desc')</script> Warm & friendly"}}
-	wantStatus(t, e.post(o, "/admin/items/"+items[0].ID+"/description", form), http.StatusSeeOther)
+	form := url.Values{notePrefix + items[0].ID: {"<script>alert('desc')</script> Warm & friendly"}}
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/notes", form), http.StatusSeeOther)
 	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/open", nil), http.StatusSeeOther)
 
 	page := e.get(e.login(voterA), "/polls/"+p.ID).Body
@@ -714,14 +714,127 @@ func TestDescriptionsAreShownAndEscaped(t *testing.T) {
 	}
 }
 
+// Saving one note, or pressing any button on the manage page, must not throw
+// away notes typed on the other photos.
+func TestNotesAreSavedTogether(t *testing.T) {
+	e := newEnv(t)
+	p, items := e.poll("Draft", store.StateDraft, 3)
+	o := e.login(owner)
+
+	page := e.get(o, "/admin/polls/"+p.ID).Body
+	for _, it := range items {
+		if !strings.Contains(page, `name="`+notePrefix+it.ID+`" form="notes"`) {
+			t.Errorf("item %s's note isn't part of the shared notes form", it.ID)
+		}
+	}
+	for _, action := range []string{"/admin/polls/" + p.ID + "/open", "/admin/items/" + items[0].ID + "/delete"} {
+		if !strings.Contains(page, `form="notes" formaction="`+action+`"`) {
+			t.Errorf("the button for %s doesn't submit the notes form", action)
+		}
+	}
+
+	notes := func(a, b, c string) url.Values {
+		return url.Values{notePrefix + items[0].ID: {a}, notePrefix + items[1].ID: {b}, notePrefix + items[2].ID: {c}}
+	}
+	want := func(when string, descriptions ...string) {
+		t.Helper()
+		got, err := e.st.Items(bg, p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for n, d := range descriptions {
+			if n >= len(got) || got[n].Description != d {
+				t.Errorf("%s: note %d isn't %q", when, n+1, d)
+			}
+		}
+	}
+
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/notes", notes("one", "two", "three")), http.StatusSeeOther)
+	want("after saving", "one", "two", "three")
+
+	wantStatus(t, e.post(o, "/admin/items/"+items[0].ID+"/delete", notes("gone", "2", "3")), http.StatusSeeOther)
+	want("after removing a photo", "2", "3")
+
+	remaining := url.Values{notePrefix + items[1].ID: {"B"}, notePrefix + items[2].ID: {"C"}}
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/open", remaining), http.StatusSeeOther)
+	want("after opening", "B", "C")
+}
+
+// Uploading reloads the page, so it must save the notes typed so far.
+func TestUploadSavesNotes(t *testing.T) {
+	e := newEnv(t)
+	p, items := e.poll("Draft", store.StateDraft, 2)
+	o := e.login(owner)
+
+	page := e.get(o, "/admin/polls/"+p.ID).Body
+	if !strings.Contains(page, `form="notes" formaction="/admin/polls/`+p.ID+`/photos" formenctype="multipart/form-data"`) {
+		t.Error("the upload button doesn't submit the notes form")
+	}
+
+	post := func(withPhoto bool, notes map[string]string) response {
+		t.Helper()
+		var buf bytes.Buffer
+		w := multipart.NewWriter(&buf)
+		// With nothing chosen, a browser still sends the field, with no filename.
+		name := ""
+		if withPhoto {
+			name = "new.jpg"
+		}
+		part, err := w.CreateFormFile("photos", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if withPhoto {
+			part.Write(testimg.JPEG(testimg.Gradient(60, 40, 2)))
+		}
+		for id, note := range notes {
+			w.WriteField(notePrefix+id, note)
+		}
+		w.Close()
+		return e.request(o, http.MethodPost, "/admin/polls/"+p.ID+"/photos", &buf, w.FormDataContentType(), nil)
+	}
+	descriptions := func() []string {
+		t.Helper()
+		got, err := e.st.Items(bg, p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var d []string
+		for _, it := range got {
+			d = append(d, it.Description)
+		}
+		return d
+	}
+
+	wantStatus(t, post(true, map[string]string{items[0].ID: "first", items[1].ID: "second"}), http.StatusSeeOther)
+	if got := descriptions(); len(got) != 3 || got[0] != "first" || got[1] != "second" || got[2] != "" {
+		t.Errorf("after uploading with notes: %q", got)
+	}
+
+	res := post(false, map[string]string{items[0].ID: "changed"})
+	wantStatus(t, res, http.StatusUnprocessableEntity)
+	if !strings.Contains(res.Body, "No photos were chosen") {
+		t.Error("an upload with no photo didn't say so")
+	}
+	if got := descriptions(); len(got) != 3 || got[0] != "changed" {
+		t.Errorf("an upload with no photo didn't save the notes: %q", got)
+	}
+
+	res = post(true, map[string]string{items[0].ID: strings.Repeat("x", maxDescriptionRunes+1), items[1].ID: "kept?"})
+	wantStatus(t, res, http.StatusUnprocessableEntity)
+	if got := descriptions(); len(got) != 4 || got[0] != "changed" || got[1] != "second" {
+		t.Errorf("a too-long note still saved some notes: %q", got)
+	}
+}
+
 func TestDescriptionAndTitleLimits(t *testing.T) {
 	e := newEnv(t)
-	_, items := e.poll("Draft", store.StateDraft, 1)
+	p, items := e.poll("Draft", store.StateDraft, 1)
 	o := e.login(owner)
-	long := url.Values{"description": {strings.Repeat("é", maxDescriptionRunes+1)}}
-	wantStatus(t, e.post(o, "/admin/items/"+items[0].ID+"/description", long), http.StatusBadRequest)
-	fits := url.Values{"description": {strings.Repeat("é", maxDescriptionRunes)}}
-	wantStatus(t, e.post(o, "/admin/items/"+items[0].ID+"/description", fits), http.StatusSeeOther)
+	long := url.Values{notePrefix + items[0].ID: {strings.Repeat("é", maxDescriptionRunes+1)}}
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/notes", long), http.StatusBadRequest)
+	fits := url.Values{notePrefix + items[0].ID: {strings.Repeat("é", maxDescriptionRunes)}}
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/notes", fits), http.StatusSeeOther)
 	wantStatus(t, e.post(o, "/admin/polls", url.Values{"title": {"  "}}), http.StatusBadRequest)
 	wantStatus(t, e.post(o, "/admin/polls", url.Values{"title": {strings.Repeat("x", maxTitleRunes+1)}}), http.StatusBadRequest)
 }
@@ -802,7 +915,7 @@ func TestNothingLinksPeopleToRatings(t *testing.T) {
 	if err != nil || len(items) != 1 {
 		t.Fatalf("items %v, err %v", items, err)
 	}
-	wantStatus(t, e.post(o, "/admin/items/"+items[0].ID+"/description", url.Values{"description": {description}}), http.StatusSeeOther)
+	wantStatus(t, e.post(o, "/admin/polls/"+pollID+"/notes", url.Values{notePrefix + items[0].ID: {description}}), http.StatusSeeOther)
 	wantStatus(t, e.post(o, "/admin/polls/"+pollID+"/open", nil), http.StatusSeeOther)
 	wantStatus(t, e.post(a, "/polls/"+pollID+"/ratings", rate(items, 5)), http.StatusSeeOther)
 	wantStatus(t, e.post(b, "/polls/"+pollID+"/ratings", rate(items, 1)), http.StatusSeeOther)

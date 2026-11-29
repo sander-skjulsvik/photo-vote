@@ -387,6 +387,35 @@ func (s *Store) SetDescription(ctx context.Context, itemID, description string) 
 	return pollID, nil
 }
 
+// SetDescriptions changes several items' descriptions in one transaction,
+// keyed by item ID. Either all of them change or none do. Closed polls can't
+// change.
+func (s *Store) SetDescriptions(ctx context.Context, descriptions map[string]string) error {
+	if len(descriptions) == 0 {
+		return nil
+	}
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		for itemID, description := range descriptions {
+			var pollID string
+			var state State
+			if err := itemPoll(ctx, tx, itemID, &pollID, &state); err != nil {
+				return err
+			}
+			if state == StateClosed {
+				return ErrConflict
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE items SET description = ? WHERE id = ?`, description, itemID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("set descriptions: %w", err)
+	}
+	return nil
+}
+
 // DeleteItem removes an item and its photo. The poll must still be a draft, so
 // a photo can't disappear after people have started rating.
 func (s *Store) DeleteItem(ctx context.Context, itemID string) (pollID string, err error) {

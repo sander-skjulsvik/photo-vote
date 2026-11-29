@@ -95,11 +95,12 @@ func (s *Server) routes() []route {
 		{pattern: "POST /admin/polls", access: accessOwner, handler: s.adminCreatePoll},
 		{pattern: "GET /admin/polls/{id}", access: accessOwner, handler: s.adminPoll},
 		{pattern: "POST /admin/polls/{id}/photos", access: accessOwner, handler: s.adminUpload, bodyLimit: maxUploadBytes},
+		{pattern: "POST /admin/polls/{id}/notes", access: accessOwner, handler: s.adminSaveNotes},
 		{pattern: "POST /admin/polls/{id}/open", access: accessOwner, handler: s.adminSetState(store.StateDraft, store.StateOpen)},
 		{pattern: "POST /admin/polls/{id}/close", access: accessOwner, handler: s.adminSetState(store.StateOpen, store.StateClosed)},
 		{pattern: "POST /admin/polls/{id}/reopen", access: accessOwner, handler: s.adminSetState(store.StateClosed, store.StateOpen)},
 		{pattern: "POST /admin/polls/{id}/delete", access: accessOwner, handler: s.adminDeletePoll},
-		{pattern: "POST /admin/items/{id}/description", access: accessOwner, handler: s.adminSetDescription},
+
 		{pattern: "POST /admin/items/{id}/delete", access: accessOwner, handler: s.adminDeleteItem},
 	}
 }

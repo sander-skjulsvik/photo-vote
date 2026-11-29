@@ -2,6 +2,7 @@
 <p><a href="/admin">← All polls</a></p>
 <h1>{{.Data.Poll.Title}} <span class="badge">{{.Data.Poll.State}}</span></h1>
 {{if .Data.Added}}<p class="notice" role="status">Added {{plural .Data.Added "photo"}}.</p>{{end}}
+{{if .Data.Saved}}<p class="notice" role="status">Notes saved.</p>{{end}}
 {{if .Data.Failures}}
 <div class="notice error" role="alert">
   <p>Some files weren't added:</p>
@@ -13,14 +14,21 @@
 <section class="panel">
   <h2>Add photos</h2>
   <p>JPEG or PNG, up to 40 MB each. Export in sRGB, because colour profiles are removed along with all other metadata. Photos can only be added or removed while the poll is a draft, because ratings depend on them.</p>
-  <form class="stack" method="post" action="/admin/polls/{{.Data.Poll.ID}}/photos" enctype="multipart/form-data">
-    <input type="file" name="photos" accept="image/jpeg,image/png" multiple required>
-    <button>Upload</button>
-  </form>
+  <div class="stack">
+    <input type="file" name="photos" form="notes" accept="image/jpeg,image/png" multiple aria-label="Photos to upload">
+    <button form="notes" formaction="/admin/polls/{{.Data.Poll.ID}}/photos" formenctype="multipart/form-data">Upload</button>
+  </div>
 </section>
-<form method="post" action="/admin/polls/{{.Data.Poll.ID}}/open"><button>Open for voting</button></form>
+{{end}}
+
+{{/* One form holds every note. The buttons that change the page, Upload
+     included, submit it too through form= and formaction=, so they save the
+     notes first and nothing typed is lost. */}}
+<form id="notes" method="post" action="/admin/polls/{{.Data.Poll.ID}}/notes"></form>
+{{if .Data.CanUpload}}
+<button form="notes" formaction="/admin/polls/{{.Data.Poll.ID}}/open">Open for voting</button>
 {{else if eq .Data.Poll.State "open"}}
-<form method="post" action="/admin/polls/{{.Data.Poll.ID}}/close"><button>Close voting and show results</button></form>
+<button form="notes" formaction="/admin/polls/{{.Data.Poll.ID}}/close">Close voting and show results</button>
 {{else}}
 <form method="post" action="/admin/polls/{{.Data.Poll.ID}}/reopen"><button>Reopen voting</button></form>
 {{end}}
@@ -36,21 +44,23 @@
   <p class="total">{{if .Count}}<strong>{{average .Average}} ★</strong> average from {{plural .Count "rating"}}{{else}}No ratings yet{{end}}</p>
   {{end}}
   {{if $.Data.Editable}}
-  <form class="stack" method="post" action="/admin/items/{{.ID}}/description">
+  <div class="stack">
     <label for="d-{{.ID}}">Note for voters (optional)</label>
     <p class="hint" id="dh-{{.ID}}">Explain what this photo is meant to show. Voters see it under the photo, marked as your note.</p>
-    <textarea id="d-{{.ID}}" name="description" rows="2" maxlength="{{$.Data.MaxDescription}}" aria-describedby="dh-{{.ID}}" placeholder="e.g. Meant to look relaxed and outdoorsy">{{.Description}}</textarea>
-    <button class="secondary">Save note</button>
-  </form>
+    <textarea id="d-{{.ID}}" name="note_{{.ID}}" form="notes" rows="2" maxlength="{{$.Data.MaxDescription}}" aria-describedby="dh-{{.ID}}" placeholder="e.g. Meant to look relaxed and outdoorsy">{{.Description}}</textarea>
+  </div>
   {{else if .Description}}
   <p class="owner-note"><span class="note-label">Owner's note:</span> {{.Description}}</p>
   {{end}}
   {{if $.Data.CanUpload}}
-  <form method="post" action="/admin/items/{{.ID}}/delete"><button class="secondary danger">Remove photo</button></form>
+  <button form="notes" formaction="/admin/items/{{.ID}}/delete" class="secondary danger">Remove photo</button>
   {{end}}
 </article>
 {{end}}
 </div>
+{{if and .Data.Editable .Data.Items}}
+<div class="notes-bar"><button form="notes">Save notes</button> <span class="hint">Saves the notes on every photo at once.</span></div>
+{{end}}
 
 <section class="panel danger-zone">
   <h2>Delete this poll</h2>

@@ -445,15 +445,16 @@ type adminPollData struct {
 	Editable       bool
 	MaxDescription int
 	Added          int
+	Saved          bool
 	Failures       []string
 }
 
 func (s *Server) adminPoll(w http.ResponseWriter, r *http.Request) {
 	added, _ := strconv.Atoi(r.URL.Query().Get("added"))
-	s.renderAdminPoll(w, r, http.StatusOK, added, nil)
+	s.renderAdminPoll(w, r, http.StatusOK, added, r.URL.Query().Get("saved") == "1", nil)
 }
 
-func (s *Server) renderAdminPoll(w http.ResponseWriter, r *http.Request, status, added int, failures []string) {
+func (s *Server) renderAdminPoll(w http.ResponseWriter, r *http.Request, status, added int, saved bool, failures []string) {
 	p, err := s.store.Poll(r.Context(), r.PathValue("id"))
 	if err != nil {
 		s.fail(w, r, err)
@@ -472,6 +473,7 @@ func (s *Server) renderAdminPoll(w http.ResponseWriter, r *http.Request, status,
 		Editable:       p.State != store.StateClosed,
 		MaxDescription: maxDescriptionRunes,
 		Added:          added,
+		Saved:          saved,
 		Failures:       failures,
 	}
 	for n, it := range items {
@@ -513,11 +515,15 @@ func (s *Server) adminUpload(w http.ResponseWriter, r *http.Request) {
 		s.renderError(w, r, http.StatusBadRequest, "That upload couldn't be read.")
 		return
 	}
-	added := 0
+	added, chosen := 0, 0
 	var failures []string
 	fail := func(name, reason string) {
 		failures = append(failures, name+": "+reason)
 	}
+	// The upload button submits the notes form, so typed notes arrive here as
+	// well and are saved along with the photos.
+	notes := map[string]string{}
+	notesOK := true
 	for {
 		part, err := reader.NextPart()
 		if errors.Is(err, io.EOF) {
@@ -526,17 +532,29 @@ func (s *Server) adminUpload(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			var tooBig *http.MaxBytesError
 			if errors.As(err, &tooBig) {
-				failures = append(failures, "The upload was too large, so the remaining files weren't read.")
+				failures = append(failures, "The upload was too large, so the remaining files and notes weren't read.")
 			} else {
-				failures = append(failures, "The upload was cut off, so the remaining files weren't read.")
+				failures = append(failures, "The upload was cut off, so the remaining files and notes weren't read.")
 			}
 			break
 		}
 		name := part.FileName()
+		if itemID, ok := strings.CutPrefix(part.FormName(), notePrefix); ok && name == "" {
+			data, err := io.ReadAll(io.LimitReader(part, maxDescriptionRunes*utf8.UTFMax+1))
+			part.Close()
+			note := strings.TrimSpace(string(data))
+			if err != nil || !utf8.ValidString(note) || utf8.RuneCountInString(note) > maxDescriptionRunes {
+				notesOK = false
+				continue
+			}
+			notes[itemID] = note
+			continue
+		}
 		if part.FormName() != "photos" || name == "" {
 			part.Close()
 			continue
 		}
+		chosen++
 		data, err := io.ReadAll(io.LimitReader(part, maxFileBytes+1))
 		part.Close()
 		if err != nil {
@@ -572,8 +590,19 @@ func (s *Server) adminUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	switch {
+	case !notesOK:
+		failures = append(failures, fmt.Sprintf("A note was over %d characters, so no notes were saved.", maxDescriptionRunes))
+	case len(notes) > 0:
+		if err := s.store.SetDescriptions(r.Context(), notes); err != nil {
+			failures = append(failures, "Your notes couldn't be saved.")
+		}
+	}
+	if chosen == 0 && len(failures) == 0 {
+		failures = append(failures, "No photos were chosen. Your notes were saved.")
+	}
 	if len(failures) > 0 {
-		s.renderAdminPoll(w, r, http.StatusUnprocessableEntity, added, failures)
+		s.renderAdminPoll(w, r, http.StatusUnprocessableEntity, added, false, failures)
 		return
 	}
 	http.Redirect(w, r, fmt.Sprintf("/admin/polls/%s?added=%d", pollID, added), http.StatusSeeOther)
@@ -582,6 +611,9 @@ func (s *Server) adminUpload(w http.ResponseWriter, r *http.Request) {
 func (s *Server) adminSetState(from, to store.State) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
+		if !s.saveNotes(w, r) {
+			return
+		}
 		if err := s.store.SetState(r.Context(), id, from, to); err != nil {
 			s.fail(w, r, err)
 			return
@@ -606,25 +638,50 @@ func (s *Server) adminDeletePoll(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/admin", http.StatusSeeOther)
 }
 
-func (s *Server) adminSetDescription(w http.ResponseWriter, r *http.Request) {
+// notePrefix starts the form field name of each owner's note. The field is
+// named after its item, as in note_<item ID>.
+const notePrefix = "note_"
+
+// saveNotes saves every owner's note in the form. The poll page's action
+// buttons submit the notes form too, so pressing one never throws away notes
+// that haven't been saved. It reports whether the request can go on, and
+// writes the error page if not.
+func (s *Server) saveNotes(w http.ResponseWriter, r *http.Request) bool {
 	if err := r.ParseForm(); err != nil {
 		s.renderError(w, r, http.StatusBadRequest, "That form couldn't be read.")
-		return
+		return false
 	}
-	description := strings.TrimSpace(r.PostForm.Get("description"))
-	if utf8.RuneCountInString(description) > maxDescriptionRunes {
-		s.renderError(w, r, http.StatusBadRequest, fmt.Sprintf("A description can have up to %d characters.", maxDescriptionRunes))
-		return
+	notes := map[string]string{}
+	for key, values := range r.PostForm {
+		itemID, ok := strings.CutPrefix(key, notePrefix)
+		if !ok || len(values) != 1 {
+			continue
+		}
+		note := strings.TrimSpace(values[0])
+		if utf8.RuneCountInString(note) > maxDescriptionRunes {
+			s.renderError(w, r, http.StatusBadRequest, fmt.Sprintf("A note can have up to %d characters.", maxDescriptionRunes))
+			return false
+		}
+		notes[itemID] = note
 	}
-	pollID, err := s.store.SetDescription(r.Context(), r.PathValue("id"), description)
-	if err != nil {
+	if err := s.store.SetDescriptions(r.Context(), notes); err != nil {
 		s.fail(w, r, err)
+		return false
+	}
+	return true
+}
+
+func (s *Server) adminSaveNotes(w http.ResponseWriter, r *http.Request) {
+	if !s.saveNotes(w, r) {
 		return
 	}
-	http.Redirect(w, r, "/admin/polls/"+pollID, http.StatusSeeOther)
+	http.Redirect(w, r, "/admin/polls/"+r.PathValue("id")+"?saved=1", http.StatusSeeOther)
 }
 
 func (s *Server) adminDeleteItem(w http.ResponseWriter, r *http.Request) {
+	if !s.saveNotes(w, r) {
+		return
+	}
 	pollID, err := s.store.DeleteItem(r.Context(), r.PathValue("id"))
 	if err != nil {
 		s.fail(w, r, err)
