@@ -1628,3 +1628,90 @@ func TestOrderDiffersBetweenPolls(t *testing.T) {
 		t.Error("the order seed equals the voter hash")
 	}
 }
+
+func comment(items []store.Item, bodies ...string) url.Values {
+	form := url.Values{}
+	for i, body := range bodies {
+		form.Set(commentPrefix+items[i].ID, body)
+	}
+	return form
+}
+
+// A comment is seen only by its writer and the owner: never by other voters,
+// on any page, and never in the logs. In an anonymous poll the owner sees no
+// name.
+func TestCommentsArePrivateToTheWriterAndOwner(t *testing.T) {
+	e := newEnv(t)
+	p, items := e.poll("Open", store.StateOpen, 2)
+	a, b, o := e.login(voterA), e.login(voterB), e.login(owner)
+	const secretA = "A-PRIVATE-COMMENT <b>bold</b>"
+	const secretB = "B-PRIVATE-COMMENT"
+
+	form := comment(items, secretA)
+	form.Set("rating_"+items[0].ID, "4")
+	wantStatus(t, e.post(a, "/polls/"+p.ID+"/ratings", form), http.StatusSeeOther)
+	wantStatus(t, e.post(b, "/polls/"+p.ID+"/ratings", comment(items, "", secretB)), http.StatusSeeOther)
+
+	escapedA := "A-PRIVATE-COMMENT &lt;b&gt;bold&lt;/b&gt;"
+	if page := e.get(a, "/polls/"+p.ID).Body; !strings.Contains(page, ">"+escapedA+"</textarea>") || strings.Contains(page, secretB) {
+		t.Error("voter A doesn't see exactly their own comment, escaped")
+	}
+	if page := e.get(b, "/polls/"+p.ID).Body; strings.Contains(page, "A-PRIVATE") {
+		t.Error("voter B sees voter A's comment while open")
+	}
+	ownerPage := e.get(o, "/admin/polls/"+p.ID).Body
+	if !strings.Contains(ownerPage, `<span class="comment-body">`+escapedA+`</span>`) || !strings.Contains(ownerPage, secretB) {
+		t.Error("the owner doesn't see both comments")
+	}
+	for _, n := range []string{voterA.Label, voterB.Label, `class="voter-name"`} {
+		if strings.Contains(ownerPage, n) {
+			t.Errorf("the owner's page of an anonymous poll shows %q", n)
+		}
+	}
+
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/close", nil), http.StatusSeeOther)
+	resultsA, resultsB := e.get(a, "/polls/"+p.ID).Body, e.get(b, "/polls/"+p.ID).Body
+	if !strings.Contains(resultsA, escapedA) || strings.Contains(resultsA, secretB) {
+		t.Error("voter A's results don't show exactly their own comment")
+	}
+	if strings.Contains(resultsB, "A-PRIVATE") {
+		t.Error("voter B's results show voter A's comment")
+	}
+	// Closed: comments are fixed.
+	wantStatus(t, e.post(a, "/polls/"+p.ID+"/ratings", comment(items, "changed")), http.StatusConflict)
+
+	if logs := e.logs.String(); strings.Contains(logs, "PRIVATE-COMMENT") {
+		t.Error("a comment is in the logs")
+	}
+}
+
+func TestNamedPollShowsWhoWroteEachComment(t *testing.T) {
+	e := newEnv(t)
+	p, items := e.poll("Draft", store.StateDraft, 1)
+	o := e.login(owner)
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/open", url.Values{settingsMarker: {"1"}}), http.StatusSeeOther)
+	a := e.login(voterA)
+	if page := e.get(a, "/polls/"+p.ID).Body; !strings.Contains(page, "Only the owner sees it, with your name.") {
+		t.Error("the comment box in a named poll doesn't say the owner sees the name")
+	}
+	wantStatus(t, e.post(a, "/polls/"+p.ID+"/ratings", comment(items, "looks great")), http.StatusSeeOther)
+	if page := e.get(o, "/admin/polls/"+p.ID).Body; !strings.Contains(page, `<span class="voter-name">`+voterA.Label+`:</span> <span class="comment-body">looks great</span>`) {
+		t.Error("the owner doesn't see who wrote the comment")
+	}
+}
+
+func TestInvalidCommentsAreRefused(t *testing.T) {
+	e := newEnv(t)
+	p, items := e.poll("Open", store.StateOpen, 1)
+	_, other := e.poll("Other", store.StateOpen, 1)
+	a := e.login(voterA)
+	wantStatus(t, e.post(a, "/polls/"+p.ID+"/ratings", comment(items, strings.Repeat("x", maxCommentRunes+1))), http.StatusBadRequest)
+	// Another poll's item in the form is ignored, as with ratings.
+	wantStatus(t, e.post(a, "/polls/"+p.ID+"/ratings", comment(other, "elsewhere")), http.StatusSeeOther)
+	if got, _ := e.st.Comments(bg, p.ID); len(got) != 0 {
+		t.Errorf("comments = %v, want none", got)
+	}
+	if got, _ := e.st.Comments(bg, other[0].PollID); len(got) != 0 {
+		t.Errorf("a comment reached another poll: %v", got)
+	}
+}

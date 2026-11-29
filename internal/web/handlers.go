@@ -27,6 +27,7 @@ const (
 	maxDescriptionRunes = 280
 	// maxPollDescriptionRunes limits the text at the top of a poll.
 	maxPollDescriptionRunes = 1000
+	maxCommentRunes         = 500
 	maxFileBytes            = 40 << 20
 	maxUploadBytes          = 600 << 20
 	uploadTimeout           = 15 * time.Minute
@@ -234,17 +235,19 @@ type starOption struct {
 
 type voteItem struct {
 	store.Item
-	Number int
-	Score  int
-	Stars  []starOption
+	Number  int
+	Score   int
+	Comment string
+	Stars   []starOption
 }
 
 type pollData struct {
-	Poll    store.Poll
-	Items   []voteItem
-	Rated   int
-	CanRate bool
-	Saved   bool
+	Poll       store.Poll
+	MaxComment int
+	Items      []voteItem
+	Rated      int
+	CanRate    bool
+	Saved      bool
 	// Preview shows the owner the page as a voter would see it, with rating
 	// turned off.
 	Preview bool
@@ -266,17 +269,21 @@ func (s *Server) pollPage(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	scores := map[string]int{}
+	scores, comments := map[string]int{}, map[string]string{}
 	if id.Voter {
-		scores, err = s.store.VoterRatings(r.Context(), p.ID, s.voterHash(p.ID, id))
-		if err != nil {
+		hash := s.voterHash(p.ID, id)
+		if scores, err = s.store.VoterRatings(r.Context(), p.ID, hash); err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		if comments, err = s.store.VoterComments(r.Context(), p.ID, hash); err != nil {
 			s.fail(w, r, err)
 			return
 		}
 	}
 
-	data := pollData{Poll: p, CanRate: id.Voter, Rated: len(scores), Saved: r.URL.Query().Get("saved") == "1"}
-	data.Items = voteItems(s.personalOrder(p.ID, id, items), scores)
+	data := pollData{Poll: p, MaxComment: maxCommentRunes, CanRate: id.Voter, Rated: len(scores), Saved: r.URL.Query().Get("saved") == "1"}
+	data.Items = voteItems(s.personalOrder(p.ID, id, items), scores, comments)
 	s.render(w, r, http.StatusOK, "poll", p.Title, data)
 }
 
@@ -291,10 +298,10 @@ func (s *Server) personalOrder(pollID string, id auth.Identity, items []store.It
 	return out
 }
 
-func voteItems(items []store.Item, scores map[string]int) []voteItem {
+func voteItems(items []store.Item, scores map[string]int, comments map[string]string) []voteItem {
 	var out []voteItem
 	for n, it := range items {
-		v := voteItem{Item: it, Number: n + 1, Score: scores[it.ID]}
+		v := voteItem{Item: it, Number: n + 1, Score: scores[it.ID], Comment: comments[it.ID]}
 		// Highest first: the stylesheet shows them in reverse, which lets plain
 		// CSS light up every star up to the chosen one.
 		for value := 5; value >= 1; value-- {
@@ -323,16 +330,17 @@ func (s *Server) adminPreview(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	data := pollData{Poll: p, Preview: true, Items: voteItems(items, nil)}
+	data := pollData{Poll: p, MaxComment: maxCommentRunes, Preview: true, Items: voteItems(items, nil, nil)}
 	s.render(w, r, http.StatusOK, "poll", "Preview: "+p.Title, data)
 }
 
 type resultItem struct {
 	store.Item
-	Number  int
-	Count   int
-	Average float64
-	Own     int
+	Number     int
+	Count      int
+	Average    float64
+	Own        int
+	OwnComment string
 }
 
 type resultsData struct {
@@ -349,10 +357,14 @@ func (s *Server) resultsPage(w http.ResponseWriter, r *http.Request, p store.Pol
 		s.fail(w, r, err)
 		return
 	}
-	own := map[string]int{}
+	own, ownComments := map[string]int{}, map[string]string{}
 	if id.Voter {
-		own, err = s.store.VoterRatings(r.Context(), p.ID, s.voterHash(p.ID, id))
-		if err != nil {
+		hash := s.voterHash(p.ID, id)
+		if own, err = s.store.VoterRatings(r.Context(), p.ID, hash); err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		if ownComments, err = s.store.VoterComments(r.Context(), p.ID, hash); err != nil {
 			s.fail(w, r, err)
 			return
 		}
@@ -361,7 +373,7 @@ func (s *Server) resultsPage(w http.ResponseWriter, r *http.Request, p store.Pol
 	// Numbered as on this person's own poll page.
 	for n, it := range s.personalOrder(p.ID, id, items) {
 		t := totals[it.ID]
-		data.Items = append(data.Items, resultItem{Item: it, Number: n + 1, Count: t.Count, Average: t.Average, Own: own[it.ID]})
+		data.Items = append(data.Items, resultItem{Item: it, Number: n + 1, Count: t.Count, Average: t.Average, Own: own[it.ID], OwnComment: ownComments[it.ID]})
 	}
 	sort.SliceStable(data.Items, func(i, j int) bool {
 		return data.Items[i].Average > data.Items[j].Average
@@ -414,8 +426,21 @@ func (s *Server) saveRatings(w http.ResponseWriter, r *http.Request) {
 		}
 		scores[it.ID] = score
 	}
+	comments := make(map[string]string, len(items))
+	for _, it := range items {
+		field := commentPrefix + it.ID
+		if !r.PostForm.Has(field) {
+			continue
+		}
+		body := strings.TrimSpace(r.PostForm.Get(field))
+		if !utf8.ValidString(body) || utf8.RuneCountInString(body) > maxCommentRunes {
+			s.renderError(w, r, http.StatusBadRequest, fmt.Sprintf("A comment can have up to %d characters.", maxCommentRunes))
+			return
+		}
+		comments[it.ID] = body
+	}
 	id := identityFrom(r)
-	err = s.store.SaveRatings(r.Context(), p.ID, store.Voter{Hash: s.voterHash(p.ID, id), Name: id.Name}, scores)
+	err = s.store.SaveVotes(r.Context(), p.ID, store.Voter{Hash: s.voterHash(p.ID, id), Name: id.Name}, scores, comments)
 	if errors.Is(err, store.ErrConflict) {
 		s.renderError(w, r, http.StatusConflict, "This poll has closed, so your last changes weren't saved.")
 		return
@@ -426,6 +451,10 @@ func (s *Server) saveRatings(w http.ResponseWriter, r *http.Request) {
 	}
 	http.Redirect(w, r, "/polls/"+p.ID+"?saved=1", http.StatusSeeOther)
 }
+
+// commentPrefix starts the form field name of each comment, as in
+// comment_<item ID>.
+const commentPrefix = "comment_"
 
 func (s *Server) image(w http.ResponseWriter, r *http.Request) {
 	photo, err := s.store.Photo(r.Context(), r.PathValue("id"))
@@ -485,6 +514,8 @@ type adminItem struct {
 	Average float64
 	// Named lists who gave what. It's only ever filled in for a named poll.
 	Named []store.NamedRating
+	// Comments carry the writer's name only in a named poll.
+	Comments []store.Comment
 }
 
 type adminPollData struct {
@@ -524,6 +555,11 @@ func (s *Server) renderAdminPoll(w http.ResponseWriter, r *http.Request, status,
 			return
 		}
 	}
+	comments, err := s.store.Comments(r.Context(), p.ID)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
 	data := adminPollData{
 		Poll:       p,
 		Voters:     voters,
@@ -539,7 +575,7 @@ func (s *Server) renderAdminPoll(w http.ResponseWriter, r *http.Request, status,
 	}
 	for n, it := range items {
 		t := totals[it.ID]
-		data.Items = append(data.Items, adminItem{Item: it, Number: n + 1, Count: t.Count, Average: t.Average, Named: named[it.ID]})
+		data.Items = append(data.Items, adminItem{Item: it, Number: n + 1, Count: t.Count, Average: t.Average, Named: named[it.ID], Comments: comments[it.ID]})
 	}
 	s.render(w, r, status, "admin_poll", p.Title, data)
 }

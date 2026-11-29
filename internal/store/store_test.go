@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -505,5 +506,114 @@ func TestDeletePollRemovesNames(t *testing.T) {
 	s.db.QueryRow(`SELECT COUNT(*) FROM voters`).Scan(&rows)
 	if rows != 0 {
 		t.Errorf("deleting the poll left %d names", rows)
+	}
+}
+
+func TestCommentsSaveReplaceAndClear(t *testing.T) {
+	s, _ := open(t)
+	p, items := pollWithItems(t, s, StateOpen, 2)
+	v := Voter{Hash: []byte("voter")}
+	a, b := items[0].ID, items[1].ID
+	if err := s.SaveVotes(ctx, p.ID, v, nil, map[string]string{a: "first", b: "other"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveVotes(ctx, p.ID, v, map[string]int{a: 4}, map[string]string{a: "changed", b: ""}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.VoterComments(ctx, p.ID, v.Hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[a] != "changed" {
+		t.Errorf("comments = %v, want the first changed and the second cleared", got)
+	}
+	if other, _ := s.VoterComments(ctx, p.ID, []byte("someone else")); len(other) != 0 {
+		t.Errorf("another voter sees %v", other)
+	}
+	if r, _ := s.VoterRatings(ctx, p.ID, v.Hash); r[a] != 4 {
+		t.Errorf("the rating saved with the comment = %v", r)
+	}
+}
+
+func TestCommentsOnlyWhileOpenAndOnlyInTheirPoll(t *testing.T) {
+	s, _ := open(t)
+	for _, state := range []State{StateDraft, StateClosed} {
+		p, items := pollWithItems(t, s, state, 1)
+		err := s.SaveVotes(ctx, p.ID, Voter{Hash: []byte("v")}, nil, map[string]string{items[0].ID: "x"})
+		if !errors.Is(err, ErrConflict) {
+			t.Errorf("%s poll: err = %v, want ErrConflict", state, err)
+		}
+	}
+	p, _ := pollWithItems(t, s, StateOpen, 1)
+	_, other := pollWithItems(t, s, StateOpen, 1)
+	err := s.SaveVotes(ctx, p.ID, Voter{Hash: []byte("v")}, nil, map[string]string{other[0].ID: "x"})
+	if !errors.Is(err, ErrNotFound) {
+		t.Errorf("another poll's item: err = %v, want ErrNotFound", err)
+	}
+}
+
+// The owner's list of comments must not tie one person's comments together in
+// an anonymous poll, so it's sorted by text, not stored order.
+func TestAnonymousCommentsHaveNoNameAndAreSortedByText(t *testing.T) {
+	s, _ := open(t)
+	p, items := pollWithItems(t, s, StateOpen, 2)
+	a, b := items[0].ID, items[1].ID
+	save := func(hash, name string, comments map[string]string) {
+		t.Helper()
+		if err := s.SaveVotes(ctx, p.ID, Voter{Hash: []byte(hash), Name: name}, nil, comments); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Hash order is h1, h2, so stored order would put h1 first under both.
+	save("h1", "One", map[string]string{a: "zebra", b: "apple"})
+	save("h2", "Two", map[string]string{a: "mango", b: "pear"})
+
+	got, err := s.Comments(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]Comment{a: {{"", "mango"}, {"", "zebra"}}, b: {{"", "apple"}, {"", "pear"}}}
+	for id, w := range want {
+		if !slices.Equal(got[id], w) {
+			t.Errorf("comments on %s = %v, want %v", id, got[id], w)
+		}
+	}
+}
+
+func TestNamedCommentsShowTheWriter(t *testing.T) {
+	s, _ := open(t)
+	p, items := pollWithItems(t, s, StateDraft, 1)
+	s.SaveDraft(ctx, p.ID, &Settings{Anonymous: false}, nil)
+	s.SetState(ctx, p.ID, StateDraft, StateOpen)
+	if err := s.SaveVotes(ctx, p.ID, Voter{Hash: []byte("h2"), Name: "Bea"}, nil, map[string]string{items[0].ID: "nice"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveVotes(ctx, p.ID, Voter{Hash: []byte("h1"), Name: "Al"}, nil, map[string]string{items[0].ID: "too dark"}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.Comments(ctx, p.ID)
+	want := []Comment{{"Al", "too dark"}, {"Bea", "nice"}}
+	if !slices.Equal(got[items[0].ID], want) {
+		t.Errorf("comments = %v, want %v", got[items[0].ID], want)
+	}
+}
+
+func TestDeletePollRemovesComments(t *testing.T) {
+	s, path := open(t)
+	p, items := pollWithItems(t, s, StateOpen, 1)
+	const body = "A-PRIVATE-COMMENT"
+	if err := s.SaveVotes(ctx, p.ID, Voter{Hash: []byte("h")}, nil, map[string]string{items[0].ID: body}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeletePoll(ctx, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	var rows int
+	s.db.QueryRow(`SELECT COUNT(*) FROM comments`).Scan(&rows)
+	if rows != 0 {
+		t.Errorf("deleting the poll left %d comments", rows)
+	}
+	if fileContains(t, path, []byte(body)) {
+		t.Error("the deleted comment is still on disk")
 	}
 }

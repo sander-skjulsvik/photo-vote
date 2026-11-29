@@ -45,7 +45,8 @@ These are the point of the project. Tests cover them, and a change that breaks o
 - **In an anonymous poll, ratings aren't linked to people on the site.** No page shows who gave which rating, including the owner's pages. Results show only each item's average and number of ratings, never a breakdown by score.
 - **In a named poll, only the owner's pages show who gave which rating.** Voter pages never show another person's name or rating.
 - **Voters don't see totals until a poll closes.** The owner can see them live.
-- **Never log a voter and a rating together.** Request logs use the route pattern, not the real path. Don't log `sub` values, names, hashes, scores, poll or item IDs, or filenames.
+- **A comment is seen only by the owner and the voter who wrote it**, never by other voters. In an anonymous poll the owner sees the text without a name, sorted by text, so the order can't tie one person's comments together across photos.
+- **Never log a voter and a rating together.** Request logs use the route pattern, not the real path. Don't log `sub` values, names, hashes, scores, comments, poll or item IDs, or filenames.
 - **Ratings store only the keyed hash** `HMAC(secret, poll ID + sub)`, with no timestamps and no rowid, so stored order can't reveal who voted when. `sub` is never written to disk. A named poll also stores each voter's display name next to the hash, in its own table; an anonymous poll never stores a name.
 - **Never store or serve an uploaded file as it arrived.** Every image is decoded, resized and re-encoded, which removes metadata such as GPS location. Original filenames aren't stored.
 - **Every route declares its access level** in the table in `internal/web/server.go`, and tests check every entry. Don't register routes any other way.

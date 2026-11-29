@@ -19,7 +19,7 @@ Open <http://localhost:8080> and pick a fake user. It uses generated pictures, a
 
 1. The owner creates a draft under `/admin`, uploads photos, and can add a description to the poll and a short note to each photo. Polls are anonymous by default; the owner can make one named instead.
 2. The owner opens the poll. Photos can't be added or removed from then on, because ratings depend on them.
-3. Voters rate any photos they like, and can change their ratings until the poll closes.
+3. Voters rate any photos they like, can leave a comment on each that only the owner sees, and can change both until the poll closes.
 4. The owner closes the poll, and voters see the results. It can be reopened.
 5. The owner deletes the poll, which permanently removes its photos and ratings.
 

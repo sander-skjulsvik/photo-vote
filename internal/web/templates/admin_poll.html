@@ -73,6 +73,14 @@
     {{range .Named}}<li><span class="voter-name">{{if .Name}}{{.Name}}{{else}}(no name from login){{end}}</span> <span>{{.Score}} ★</span></li>{{end}}
   </ul>
   {{end}}
+  {{if .Comments}}
+  <div class="comments">
+    <h3>{{plural (len .Comments) "comment"}}</h3>
+    <ul>
+      {{range .Comments}}<li>{{if not $.Data.Poll.Anonymous}}<span class="voter-name">{{if .Name}}{{.Name}}{{else}}(no name from login){{end}}:</span> {{end}}<span class="comment-body">{{.Body}}</span></li>{{end}}
+    </ul>
+  </div>
+  {{end}}
   {{end}}
   {{if $.Data.Editable}}
   <div class="stack">
