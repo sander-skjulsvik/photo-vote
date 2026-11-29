@@ -1715,3 +1715,59 @@ func TestInvalidCommentsAreRefused(t *testing.T) {
 		t.Errorf("a comment reached another poll: %v", got)
 	}
 }
+
+// The owner sees the standard deviation from two ratings. Voters see it in the
+// results only from five, since with fewer it gives the scores away.
+func TestStandardDeviationThresholds(t *testing.T) {
+	e := newEnv(t)
+	p, items := e.poll("Open", store.StateOpen, 3)
+	// Photo 1: one rating. Photo 2: four. Photo 3: five.
+	ratings := []map[string]int{
+		{items[0].ID: 3, items[1].ID: 1, items[2].ID: 1},
+		{items[1].ID: 5, items[2].ID: 5},
+		{items[1].ID: 1, items[2].ID: 1},
+		{items[1].ID: 5, items[2].ID: 5},
+		{items[2].ID: 3},
+	}
+	for v, scores := range ratings {
+		if err := e.st.SaveRatings(bg, p.ID, store.Voter{Hash: []byte(fmt.Sprint("voter-", v))}, scores); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stddevOf := func(page, photoID string) string {
+		t.Helper()
+		start := strings.Index(page, `<img src="/images/`+photoID+`"`)
+		if start < 0 {
+			t.Fatalf("photo %s isn't on the page", photoID)
+		}
+		rest := page[start:]
+		if end := strings.Index(rest[1:], `<img src="/images/`); end >= 0 {
+			rest = rest[:end+1]
+		}
+		m := regexp.MustCompile(`standard deviation ([0-9.]+)`).FindStringSubmatch(rest)
+		if m == nil {
+			return ""
+		}
+		return m[1]
+	}
+
+	o := e.login(owner)
+	ownerPage := e.get(o, "/admin/polls/"+p.ID).Body
+	for photo, want := range map[string]string{items[0].PhotoID: "", items[1].PhotoID: "2.0", items[2].PhotoID: "1.8"} {
+		if got := stddevOf(ownerPage, photo); got != want {
+			t.Errorf("owner page: photo %s standard deviation %q, want %q", photo, got, want)
+		}
+	}
+
+	a := e.login(voterA)
+	if strings.Contains(e.get(a, "/polls/"+p.ID).Body, "standard deviation") {
+		t.Error("a voter sees the standard deviation before close")
+	}
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/close", nil), http.StatusSeeOther)
+	results := e.get(a, "/polls/"+p.ID).Body
+	for photo, want := range map[string]string{items[0].PhotoID: "", items[1].PhotoID: "", items[2].PhotoID: "1.8"} {
+		if got := stddevOf(results, photo); got != want {
+			t.Errorf("results: photo %s standard deviation %q, want %q", photo, got, want)
+		}
+	}
+}

@@ -67,7 +67,7 @@
   </a>
   <div class="caption"><h2>Photo {{.Number}}</h2></div>
   {{if $.Data.ShowTotals}}
-  <p class="total">{{if .Count}}<strong>{{average .Average}} ★</strong> average from {{plural .Count "rating"}}{{else}}No ratings yet{{end}}</p>
+  <p class="total">{{if .Count}}<strong>{{average .Average}} ★</strong> average from {{plural .Count "rating"}}{{if .ShowStdDev}}<span class="stddev">, standard deviation {{average .StdDev}}</span>{{end}}{{else}}No ratings yet{{end}}</p>
   {{if .Named}}
   <ul class="named-ratings" aria-label="Who gave which rating">
     {{range .Named}}<li><span class="voter-name">{{if .Name}}{{.Name}}{{else}}(no name from login){{end}}</span> <span>{{.Score}} ★</span></li>{{end}}

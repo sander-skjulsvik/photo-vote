@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"time"
 
@@ -117,6 +118,8 @@ type StoredPhoto struct {
 type Total struct {
 	Count   int
 	Average float64
+	// StdDev is the population standard deviation of the scores.
+	StdDev float64
 }
 
 // Store is the database handle.
@@ -749,7 +752,7 @@ func (s *Store) VoterRatings(ctx context.Context, pollID string, voterHash []byt
 // people rated anything in the poll.
 func (s *Store) Totals(ctx context.Context, pollID string) (map[string]Total, int, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT r.item_id, COUNT(*), AVG(r.score)
+		SELECT r.item_id, COUNT(*), AVG(r.score), AVG(r.score * r.score)
 		FROM ratings r JOIN items i ON i.id = r.item_id
 		WHERE i.poll_id = ?
 		GROUP BY r.item_id`, pollID)
@@ -761,9 +764,12 @@ func (s *Store) Totals(ctx context.Context, pollID string) (map[string]Total, in
 	for rows.Next() {
 		var itemID string
 		var t Total
-		if err := rows.Scan(&itemID, &t.Count, &t.Average); err != nil {
+		var meanSquare float64
+		if err := rows.Scan(&itemID, &t.Count, &t.Average, &meanSquare); err != nil {
 			return nil, 0, fmt.Errorf("read total: %w", err)
 		}
+		// SQLite has no STDDEV. Rounding can make the variance a hair below zero.
+		t.StdDev = math.Sqrt(max(0, meanSquare-t.Average*t.Average))
 		totals[itemID] = t
 	}
 	if err := rows.Err(); err != nil {

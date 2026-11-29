@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -615,5 +616,28 @@ func TestDeletePollRemovesComments(t *testing.T) {
 	}
 	if fileContains(t, path, []byte(body)) {
 		t.Error("the deleted comment is still on disk")
+	}
+}
+
+func TestTotalsStandardDeviation(t *testing.T) {
+	s, _ := open(t)
+	p, items := pollWithItems(t, s, StateOpen, 3)
+	cases := [][]int{{1, 5}, {3, 3, 3}, {1, 2, 3, 4, 5}}
+	want := []float64{2, 0, math.Sqrt2} // population, not sample
+	for n, scores := range cases {
+		for v, score := range scores {
+			if err := s.SaveRatings(ctx, p.ID, Voter{Hash: []byte{byte(v)}}, map[string]int{items[n].ID: score}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	totals, _, err := s.Totals(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for n, it := range items {
+		if got := totals[it.ID].StdDev; math.Abs(got-want[n]) > 1e-9 {
+			t.Errorf("scores %v: standard deviation = %v, want %v", cases[n], got, want[n])
+		}
 	}
 }

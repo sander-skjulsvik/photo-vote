@@ -42,7 +42,7 @@ JavaScript is allowed for comforts such as the photo viewer, under these rules:
 These are the point of the project. Tests cover them, and a change that breaks one is wrong even if the tests are updated to match.
 
 - **Polls are anonymous unless the owner chooses otherwise**, and voters are told which kind they're in. The setting is fixed once a poll opens.
-- **In an anonymous poll, ratings aren't linked to people on the site.** No page shows who gave which rating, including the owner's pages. Results show only each item's average and number of ratings, never a breakdown by score.
+- **In an anonymous poll, ratings aren't linked to people on the site.** No page shows who gave which rating, including the owner's pages. Results show only each item's average, number of ratings and standard deviation, never a breakdown by score. Voters see the standard deviation only from 5 ratings, because with fewer it and the average give the scores away.
 - **In a named poll, only the owner's pages show who gave which rating.** Voter pages never show another person's name or rating.
 - **Voters don't see totals until a poll closes.** The owner can see them live.
 - **A comment is seen only by the owner and the voter who wrote it**, never by other voters. In an anonymous poll the owner sees the text without a name, sorted by text, so the order can't tie one person's comments together across photos.

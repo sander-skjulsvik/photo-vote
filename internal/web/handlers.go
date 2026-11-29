@@ -28,10 +28,17 @@ const (
 	// maxPollDescriptionRunes limits the text at the top of a poll.
 	maxPollDescriptionRunes = 1000
 	maxCommentRunes         = 500
-	maxFileBytes            = 40 << 20
-	maxUploadBytes          = 600 << 20
-	uploadTimeout           = 15 * time.Minute
-	flowCookieAge           = 10 * time.Minute
+
+	// Voters see a photo's standard deviation only from this many ratings.
+	// With fewer, it and the average together give the scores away: an
+	// average of 3 and a deviation of 2 from two ratings can only be 1 and 5.
+	minRatingsForVoterStdDev = 5
+	// The owner sees it from two ratings. With one, there is no spread.
+	minRatingsForOwnerStdDev = 2
+	maxFileBytes             = 40 << 20
+	maxUploadBytes           = 600 << 20
+	uploadTimeout            = 15 * time.Minute
+	flowCookieAge            = 10 * time.Minute
 )
 
 // --- Templates ---
@@ -339,6 +346,8 @@ type resultItem struct {
 	Number     int
 	Count      int
 	Average    float64
+	StdDev     float64
+	ShowStdDev bool
 	Own        int
 	OwnComment string
 }
@@ -373,7 +382,9 @@ func (s *Server) resultsPage(w http.ResponseWriter, r *http.Request, p store.Pol
 	// Numbered as on this person's own poll page.
 	for n, it := range s.personalOrder(p.ID, id, items) {
 		t := totals[it.ID]
-		data.Items = append(data.Items, resultItem{Item: it, Number: n + 1, Count: t.Count, Average: t.Average, Own: own[it.ID], OwnComment: ownComments[it.ID]})
+		data.Items = append(data.Items, resultItem{Item: it, Number: n + 1, Count: t.Count, Average: t.Average,
+			StdDev: t.StdDev, ShowStdDev: t.Count >= minRatingsForVoterStdDev,
+			Own: own[it.ID], OwnComment: ownComments[it.ID]})
 	}
 	sort.SliceStable(data.Items, func(i, j int) bool {
 		return data.Items[i].Average > data.Items[j].Average
@@ -509,9 +520,11 @@ func (s *Server) adminCreatePoll(w http.ResponseWriter, r *http.Request) {
 
 type adminItem struct {
 	store.Item
-	Number  int
-	Count   int
-	Average float64
+	Number     int
+	Count      int
+	Average    float64
+	StdDev     float64
+	ShowStdDev bool
 	// Named lists who gave what. It's only ever filled in for a named poll.
 	Named []store.NamedRating
 	// Comments carry the writer's name only in a named poll.
@@ -575,7 +588,9 @@ func (s *Server) renderAdminPoll(w http.ResponseWriter, r *http.Request, status,
 	}
 	for n, it := range items {
 		t := totals[it.ID]
-		data.Items = append(data.Items, adminItem{Item: it, Number: n + 1, Count: t.Count, Average: t.Average, Named: named[it.ID], Comments: comments[it.ID]})
+		data.Items = append(data.Items, adminItem{Item: it, Number: n + 1, Count: t.Count, Average: t.Average,
+			StdDev: t.StdDev, ShowStdDev: t.Count >= minRatingsForOwnerStdDev,
+			Named: named[it.ID], Comments: comments[it.ID]})
 	}
 	s.render(w, r, status, "admin_poll", p.Title, data)
 }
