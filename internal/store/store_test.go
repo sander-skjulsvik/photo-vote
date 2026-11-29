@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -321,5 +322,89 @@ func TestReopenKeepsSchemaAndData(t *testing.T) {
 	got, err := s.Poll(ctx, p.ID)
 	if err != nil || got.Title != "Keep me" {
 		t.Errorf("poll after reopen = %+v, err %v", got, err)
+	}
+}
+
+// The live database was made by the first schema and already holds a poll, so
+// every migration has to keep existing rows and give them sensible defaults.
+func TestMigrationKeepsExistingPolls(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", path+"?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		migrations[0],
+		`PRAGMA user_version = 1`,
+		`INSERT INTO polls (id, title, state, created_at) VALUES ('p1', 'Old poll', 'open', 1)`,
+		`INSERT INTO items (id, poll_id, position, description) VALUES ('i1', 'p1', 1, 'old note')`,
+		`INSERT INTO photos (id, item_id, width, height, jpeg) VALUES ('ph1', 'i1', 10, 20, x'00')`,
+		`INSERT INTO ratings (voter_hash, item_id, score) VALUES (x'01', 'i1', 4)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	db.Close()
+
+	s, err := Open(path, Limits{MaxItemsPerPoll: 3, MaxStorageBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var version int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != len(migrations) {
+		t.Errorf("schema version = %d (err %v), want %d", version, err, len(migrations))
+	}
+	p, err := s.Poll(ctx, "p1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Title != "Old poll" || p.State != StateOpen || p.Description != "" {
+		t.Errorf("migrated poll = %+v, want the old title and state with no description", p)
+	}
+	items, _ := s.Items(ctx, "p1")
+	if len(items) != 1 || items[0].Description != "old note" {
+		t.Errorf("migrated items = %+v", items)
+	}
+	totals, _, _ := s.Totals(ctx, "p1")
+	if totals["i1"].Count != 1 || totals["i1"].Average != 4 {
+		t.Errorf("migrated totals = %+v", totals)
+	}
+}
+
+// The poll description follows the same rule as the notes: fixed once open.
+func TestPollDescriptionLockedOnceOpen(t *testing.T) {
+	s, _ := open(t)
+	draft, _ := pollWithItems(t, s, StateDraft, 0)
+	if err := s.SaveDraft(ctx, draft.ID, &Settings{Description: "What to rate"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.Poll(ctx, draft.ID); got.Description != "What to rate" {
+		t.Errorf("description = %q", got.Description)
+	}
+	for _, state := range []State{StateOpen, StateClosed} {
+		p, _ := pollWithItems(t, s, state, 0)
+		if err := s.SaveDraft(ctx, p.ID, &Settings{Description: "new"}, nil); !errors.Is(err, ErrConflict) {
+			t.Errorf("%s poll: err = %v, want ErrConflict", state, err)
+		}
+		if got, _ := s.Poll(ctx, p.ID); got.Description != "" {
+			t.Errorf("%s poll's description changed to %q", state, got.Description)
+		}
+	}
+	if err := s.SaveDraft(ctx, "no-such-poll", &Settings{}, nil); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown poll: err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestSaveDraftIsAllOrNothing(t *testing.T) {
+	s, _ := open(t)
+	p, items := pollWithItems(t, s, StateDraft, 1)
+	err := s.SaveDraft(ctx, p.ID, &Settings{Description: "changed"}, map[string]string{items[0].ID: "note", "no-such-item": "x"})
+	if !errors.Is(err, ErrNotFound) {
+		t.Errorf("err = %v, want ErrNotFound", err)
+	}
+	if got, _ := s.Poll(ctx, p.ID); got.Description != "" {
+		t.Errorf("a failed save still changed the description to %q", got.Description)
 	}
 }

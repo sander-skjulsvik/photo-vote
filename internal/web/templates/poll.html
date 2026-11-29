@@ -1,6 +1,7 @@
 {{define "content"}}
 <p class="back"><a href="/">All polls</a></p>
 <h1>{{.Data.Poll.Title}}</h1>
+{{if .Data.Poll.Description}}<p class="poll-description">{{.Data.Poll.Description}}</p>{{end}}
 {{if .Data.Saved}}<p class="notice" role="status">Your ratings are saved. You can change them until the poll closes.</p>{{end}}
 {{if .Data.CanRate}}
 <p>Give each photo 1 to 5 stars, then press <strong>Save ratings</strong>. You can skip any you like, and come back to change your ratings until the poll closes.</p>

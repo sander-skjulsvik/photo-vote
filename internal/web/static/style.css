@@ -311,6 +311,7 @@ ul.polls a:hover { text-decoration: none; color: var(--accent); }
   text-transform: uppercase;
   color: var(--accent);
 }
+.poll-description { white-space: pre-line; overflow-wrap: anywhere; }
 .hint { margin: 0; font-size: .875rem; color: var(--muted); }
 /* The manage page's notes bar. It sits mid-page, above the delete panel, so it
    stays within the content width, unlike the voter page's .save-bar. */

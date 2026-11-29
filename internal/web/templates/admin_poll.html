@@ -2,7 +2,7 @@
 <p class="back"><a href="/admin">All polls</a></p>
 <h1>{{.Data.Poll.Title}} <span class="badge badge-{{.Data.Poll.State}}">{{.Data.Poll.State}}</span></h1>
 {{if .Data.Added}}<p class="notice" role="status">Added {{plural .Data.Added "photo"}}.</p>{{end}}
-{{if .Data.Saved}}<p class="notice" role="status">Notes saved.</p>{{end}}
+{{if .Data.Saved}}<p class="notice" role="status">The description and notes are saved.</p>{{end}}
 {{if .Data.Failures}}
 <div class="notice error" role="alert">
   <p>Some files weren't added:</p>
@@ -25,6 +25,22 @@
      included, submit it too through form= and formaction=, so they save the
      notes first and nothing typed is lost. */}}
 <form id="notes" method="post" action="/admin/polls/{{.Data.Poll.ID}}/notes"></form>
+{{if .Data.Editable}}
+<section class="panel">
+  <h2>About this poll</h2>
+  <input type="hidden" name="settings" value="1" form="notes">
+  <div class="stack">
+    <label for="poll-description">Description for voters (optional)</label>
+    <p class="hint" id="poll-description-hint">Shown at the top of the poll, for example what the photos are for and what to rate them on. It can't change once the poll opens.</p>
+    <textarea id="poll-description" name="poll_description" form="notes" rows="3" maxlength="{{.Data.MaxPollDesc}}" aria-describedby="poll-description-hint">{{.Data.Poll.Description}}</textarea>
+  </div>
+</section>
+{{else if .Data.Poll.Description}}
+<section class="panel">
+  <h2>About this poll</h2>
+  <p class="poll-description">{{.Data.Poll.Description}}</p>
+</section>
+{{end}}
 <div class="actions">
 {{if .Data.CanUpload}}
 <button form="notes" formaction="/admin/polls/{{.Data.Poll.ID}}/open">Open for voting</button>
@@ -62,8 +78,8 @@
 </article>
 {{end}}
 </div>
-{{if and .Data.Editable .Data.Items}}
-<div class="notes-bar"><button form="notes">Save notes</button> <span class="hint">Saves the notes on every photo at once.</span></div>
+{{if .Data.Editable}}
+<div class="notes-bar"><button form="notes">Save notes</button> <span class="hint">Saves the description and the notes on every photo at once.</span></div>
 {{end}}
 
 <section class="panel danger-zone">

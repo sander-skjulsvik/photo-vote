@@ -47,10 +47,19 @@ type Limits struct {
 
 // Poll is a set of items that voters rate.
 type Poll struct {
-	ID        string
-	Title     string
-	State     State
-	CreatedAt time.Time
+	ID    string
+	Title string
+	// Description is shown to voters at the top of the poll. It can be empty,
+	// and only changes while the poll is a draft.
+	Description string
+	State       State
+	CreatedAt   time.Time
+}
+
+// Settings are the parts of a poll the owner sets on the manage page. Like the
+// notes, they can only change while the poll is a draft.
+type Settings struct {
+	Description string
 }
 
 // Item is the thing being rated. It has one photo for now, and is separate
@@ -121,6 +130,9 @@ CREATE TABLE ratings (
 	PRIMARY KEY (voter_hash, item_id)
 ) WITHOUT ROWID;
 CREATE INDEX ratings_item ON ratings(item_id);
+`, `
+-- Existing polls get an empty description.
+ALTER TABLE polls ADD COLUMN description TEXT NOT NULL DEFAULT '';
 `}
 
 // Open opens the database at path and brings its schema up to date.
@@ -198,6 +210,20 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
+const pollColumns = `id, title, description, state, created_at`
+
+type scanner interface{ Scan(dest ...any) error }
+
+func scanPoll(row scanner) (Poll, error) {
+	var p Poll
+	var created int64
+	if err := row.Scan(&p.ID, &p.Title, &p.Description, &p.State, &created); err != nil {
+		return Poll{}, err
+	}
+	p.CreatedAt = time.Unix(created, 0).UTC()
+	return p, nil
+}
+
 // CreatePoll adds a new draft poll.
 func (s *Store) CreatePoll(ctx context.Context, title string) (Poll, error) {
 	p := Poll{ID: newID(), Title: title, State: StateDraft, CreatedAt: time.Now().UTC().Truncate(time.Second)}
@@ -212,7 +238,7 @@ func (s *Store) CreatePoll(ctx context.Context, title string) (Poll, error) {
 
 // Polls lists polls in the given states, newest first.
 func (s *Store) Polls(ctx context.Context, states ...State) ([]Poll, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, title, state, created_at FROM polls ORDER BY created_at DESC, id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+pollColumns+` FROM polls ORDER BY created_at DESC, id`)
 	if err != nil {
 		return nil, fmt.Errorf("list polls: %w", err)
 	}
@@ -224,12 +250,10 @@ func (s *Store) Polls(ctx context.Context, states ...State) ([]Poll, error) {
 	}
 	var polls []Poll
 	for rows.Next() {
-		var p Poll
-		var created int64
-		if err := rows.Scan(&p.ID, &p.Title, &p.State, &created); err != nil {
+		p, err := scanPoll(rows)
+		if err != nil {
 			return nil, fmt.Errorf("read poll: %w", err)
 		}
-		p.CreatedAt = time.Unix(created, 0).UTC()
 		if want[p.State] {
 			polls = append(polls, p)
 		}
@@ -239,18 +263,13 @@ func (s *Store) Polls(ctx context.Context, states ...State) ([]Poll, error) {
 
 // Poll returns one poll.
 func (s *Store) Poll(ctx context.Context, id string) (Poll, error) {
-	var p Poll
-	var created int64
-	err := s.db.QueryRowContext(ctx,
-		`SELECT id, title, state, created_at FROM polls WHERE id = ?`, id,
-	).Scan(&p.ID, &p.Title, &p.State, &created)
+	p, err := scanPoll(s.db.QueryRowContext(ctx, `SELECT `+pollColumns+` FROM polls WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Poll{}, ErrNotFound
 	}
 	if err != nil {
 		return Poll{}, fmt.Errorf("read poll: %w", err)
 	}
-	p.CreatedAt = time.Unix(created, 0).UTC()
 	return p, nil
 }
 
@@ -392,11 +411,36 @@ func (s *Store) SetDescription(ctx context.Context, itemID, description string) 
 // returns ErrNotFound. Either all of them change or none do. Only drafts can
 // change.
 func (s *Store) SetDescriptions(ctx context.Context, pollID string, descriptions map[string]string) error {
-	if len(descriptions) == 0 {
+	return s.SaveDraft(ctx, pollID, nil, descriptions)
+}
+
+// SaveDraft saves the owner's edits to a draft in one transaction: the poll's
+// settings, unless settings is nil, and the notes keyed by item ID. Every item
+// must belong to pollID, or it returns ErrNotFound. Either everything changes
+// or nothing does. It returns ErrConflict once the poll has opened, so every
+// voter sees the same text.
+func (s *Store) SaveDraft(ctx context.Context, pollID string, settings *Settings, notes map[string]string) error {
+	if settings == nil && len(notes) == 0 {
 		return nil
 	}
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
-		for itemID, description := range descriptions {
+		if settings != nil {
+			var state State
+			err := tx.QueryRowContext(ctx, `SELECT state FROM polls WHERE id = ?`, pollID).Scan(&state)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			if err != nil {
+				return err
+			}
+			if state != StateDraft {
+				return ErrConflict
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE polls SET description = ? WHERE id = ?`, settings.Description, pollID); err != nil {
+				return err
+			}
+		}
+		for itemID, description := range notes {
 			state, err := pollItemState(ctx, tx, pollID, itemID)
 			if err != nil {
 				return err
@@ -411,7 +455,7 @@ func (s *Store) SetDescriptions(ctx context.Context, pollID string, descriptions
 		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("set descriptions: %w", err)
+		return fmt.Errorf("save draft: %w", err)
 	}
 	return nil
 }

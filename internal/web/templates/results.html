@@ -1,6 +1,7 @@
 {{define "content"}}
 <p class="back"><a href="/">All polls</a></p>
 <h1>{{.Data.Poll.Title}}</h1>
+{{if .Data.Poll.Description}}<p class="poll-description">{{.Data.Poll.Description}}</p>{{end}}
 <p>This poll has closed. {{people .Data.Voters}} rated at least one photo. The highest average comes first.</p>
 <div class="items">
 {{range .Data.Items}}

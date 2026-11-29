@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,10 +23,12 @@ import (
 const (
 	maxTitleRunes       = 120
 	maxDescriptionRunes = 280
-	maxFileBytes        = 40 << 20
-	maxUploadBytes      = 600 << 20
-	uploadTimeout       = 15 * time.Minute
-	flowCookieAge       = 10 * time.Minute
+	// maxPollDescriptionRunes limits the text at the top of a poll.
+	maxPollDescriptionRunes = 1000
+	maxFileBytes            = 40 << 20
+	maxUploadBytes          = 600 << 20
+	uploadTimeout           = 15 * time.Minute
+	flowCookieAge           = 10 * time.Minute
 )
 
 // --- Templates ---
@@ -448,6 +451,7 @@ type adminPollData struct {
 	CanUpload      bool
 	Editable       bool
 	MaxDescription int
+	MaxPollDesc    int
 	Added          int
 	Saved          bool
 	Failures       []string
@@ -477,6 +481,7 @@ func (s *Server) renderAdminPoll(w http.ResponseWriter, r *http.Request, status,
 		// Notes are fixed once voting starts, so every rating sees the same text.
 		Editable:       p.State == store.StateDraft,
 		MaxDescription: maxDescriptionRunes,
+		MaxPollDesc:    maxPollDescriptionRunes,
 		Added:          added,
 		Saved:          saved,
 		Failures:       failures,
@@ -529,6 +534,7 @@ func (s *Server) adminUpload(w http.ResponseWriter, r *http.Request) {
 	// well and are saved along with the photos.
 	notes := map[string]string{}
 	notesOK := true
+	settingsFields := url.Values{}
 	for {
 		part, err := reader.NextPart()
 		if errors.Is(err, io.EOF) {
@@ -553,6 +559,16 @@ func (s *Server) adminUpload(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			notes[itemID] = note
+			continue
+		}
+		if field := part.FormName(); name == "" && isSettingsField(field) {
+			data, err := io.ReadAll(io.LimitReader(part, maxPollDescriptionRunes*utf8.UTFMax+1))
+			part.Close()
+			if err != nil {
+				notesOK = false
+				continue
+			}
+			settingsFields.Add(field, string(data))
 			continue
 		}
 		if part.FormName() != "photos" || name == "" {
@@ -595,11 +611,14 @@ func (s *Server) adminUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	settings, settingsErr := draftSettings(settingsFields)
 	switch {
 	case !notesOK:
 		failures = append(failures, fmt.Sprintf("A note was over %d characters, so no notes were saved.", maxDescriptionRunes))
-	case len(notes) > 0:
-		if err := s.store.SetDescriptions(r.Context(), pollID, notes); err != nil {
+	case settingsErr != "":
+		failures = append(failures, settingsErr+" Your notes weren't saved either.")
+	case len(notes) > 0 || settings != nil:
+		if err := s.store.SaveDraft(r.Context(), pollID, settings, notes); err != nil {
 			failures = append(failures, "Your notes couldn't be saved.")
 		}
 	}
@@ -670,11 +689,42 @@ func (s *Server) saveNotes(w http.ResponseWriter, r *http.Request) bool {
 		}
 		notes[itemID] = note
 	}
-	if err := s.store.SetDescriptions(r.Context(), r.PathValue("id"), notes); err != nil {
+	settings, msg := draftSettings(r.PostForm)
+	if msg != "" {
+		s.renderError(w, r, http.StatusBadRequest, msg)
+		return false
+	}
+	if err := s.store.SaveDraft(r.Context(), r.PathValue("id"), settings, notes); err != nil {
 		s.fail(w, r, err)
 		return false
 	}
 	return true
+}
+
+// The poll's settings are in the notes form while it's a draft. settingsMarker
+// says they are: a checkbox that isn't ticked sends nothing, so without the
+// marker a missing field couldn't be told apart from a form that never had it.
+const (
+	settingsMarker       = "settings"
+	pollDescriptionField = "poll_description"
+)
+
+func isSettingsField(name string) bool {
+	return name == settingsMarker || name == pollDescriptionField
+}
+
+// draftSettings reads the poll's settings from the notes form. It returns nil
+// if the form doesn't carry them, as on an open poll, or a message for the
+// owner if they aren't valid.
+func draftSettings(form url.Values) (*store.Settings, string) {
+	if form.Get(settingsMarker) != "1" {
+		return nil, ""
+	}
+	description := strings.TrimSpace(form.Get(pollDescriptionField))
+	if !utf8.ValidString(description) || utf8.RuneCountInString(description) > maxPollDescriptionRunes {
+		return nil, fmt.Sprintf("The poll description can have up to %d characters.", maxPollDescriptionRunes)
+	}
+	return &store.Settings{Description: description}, ""
 }
 
 func (s *Server) adminSaveNotes(w http.ResponseWriter, r *http.Request) {

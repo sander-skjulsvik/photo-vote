@@ -1328,3 +1328,78 @@ func TestLoginUnavailableWhenProviderIsDown(t *testing.T) {
 	wantStatus(t, e.get(newClient(), "/login"), http.StatusServiceUnavailable)
 	wantStatus(t, e.get(newClient(), "/healthz"), http.StatusOK)
 }
+
+// The poll description is written on the manage page, saved by any button
+// there, shown escaped at the top of the poll, and fixed once the poll opens.
+func TestPollDescription(t *testing.T) {
+	e := newEnv(t)
+	p, items := e.poll("Draft", store.StateDraft, 1)
+	o := e.login(owner)
+
+	page := e.get(o, "/admin/polls/"+p.ID).Body
+	for _, field := range []string{`name="settings" value="1" form="notes"`, `name="poll_description" form="notes"`} {
+		if !strings.Contains(page, field) {
+			t.Errorf("the manage page is missing %s", field)
+		}
+	}
+	description := func() string {
+		t.Helper()
+		got, err := e.st.Poll(bg, p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got.Description
+	}
+	form := func(d string) url.Values {
+		return url.Values{settingsMarker: {"1"}, pollDescriptionField: {d}, notePrefix + items[0].ID: {"note"}}
+	}
+
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/notes", form("  first  ")), http.StatusSeeOther)
+	if got := description(); got != "first" {
+		t.Errorf("after saving: %q", got)
+	}
+	// A form without the settings, as from an old page, leaves it alone.
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/notes", url.Values{notePrefix + items[0].ID: {"n"}}), http.StatusSeeOther)
+	if got := description(); got != "first" {
+		t.Errorf("a form without the settings changed the description to %q", got)
+	}
+	res := e.post(o, "/admin/polls/"+p.ID+"/notes", form(strings.Repeat("x", maxPollDescriptionRunes+1)))
+	wantStatus(t, res, http.StatusBadRequest)
+	if got := description(); got != "first" {
+		t.Errorf("a too-long description was saved: %.20q", got)
+	}
+
+	// Uploading saves it too.
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	part, _ := w.CreateFormFile("photos", "new.jpg")
+	part.Write(testimg.JPEG(testimg.Gradient(60, 40, 2)))
+	w.WriteField(settingsMarker, "1")
+	w.WriteField(pollDescriptionField, "from upload")
+	w.Close()
+	wantStatus(t, e.request(o, http.MethodPost, "/admin/polls/"+p.ID+"/photos", &buf, w.FormDataContentType(), nil), http.StatusSeeOther)
+	if got := description(); got != "from upload" {
+		t.Errorf("upload didn't save the description: %q", got)
+	}
+
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/open", form("<script>alert('x')</script> Rate the light & mood")), http.StatusSeeOther)
+	voterPage := e.get(e.login(voterA), "/polls/"+p.ID).Body
+	if !strings.Contains(voterPage, `<p class="poll-description">&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt; Rate the light &amp; mood</p>`) {
+		t.Error("the description isn't shown, escaped, on the voter's page")
+	}
+
+	ownerPage := e.get(o, "/admin/polls/"+p.ID).Body
+	if strings.Contains(ownerPage, `name="poll_description"`) || strings.Contains(ownerPage, `name="settings"`) {
+		t.Error("an open poll's manage page can still edit the settings")
+	}
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/notes", url.Values{settingsMarker: {"1"}, pollDescriptionField: {"changed"}}), http.StatusConflict)
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/close", url.Values{settingsMarker: {"1"}, pollDescriptionField: {"changed"}}), http.StatusConflict)
+	if got := description(); !strings.HasSuffix(got, "light & mood") {
+		t.Errorf("the description changed after opening: %q", got)
+	}
+
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/close", nil), http.StatusSeeOther)
+	if !strings.Contains(e.get(e.login(voterA), "/polls/"+p.ID).Body, `class="poll-description"`) {
+		t.Error("the results page doesn't show the description")
+	}
+}
