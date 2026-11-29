@@ -34,11 +34,16 @@
     <p class="hint" id="poll-description-hint">Shown at the top of the poll, for example what the photos are for and what to rate them on. It can't change once the poll opens.</p>
     <textarea id="poll-description" name="poll_description" form="notes" rows="3" maxlength="{{.Data.MaxPollDesc}}" aria-describedby="poll-description-hint">{{.Data.Poll.Description}}</textarea>
   </div>
+  <div class="stack">
+    <label class="check"><input type="checkbox" name="anonymous" value="1" form="notes" aria-describedby="anonymous-hint"{{if .Data.Poll.Anonymous}} checked{{end}}> Anonymous voting</label>
+    <p class="hint" id="anonymous-hint">Anonymous: you see only averages and counts. Untick it to see who gave which rating. Voters are told which kind of poll it is, and it can't change once the poll opens.</p>
+  </div>
 </section>
-{{else if .Data.Poll.Description}}
+{{else}}
 <section class="panel">
   <h2>About this poll</h2>
-  <p class="poll-description">{{.Data.Poll.Description}}</p>
+  {{if .Data.Poll.Description}}<p class="poll-description">{{.Data.Poll.Description}}</p>{{end}}
+  <p class="anonymity">{{if .Data.Poll.Anonymous}}Anonymous: you see averages and counts, not who gave what.{{else}}Named: you see who gave which rating.{{end}}</p>
 </section>
 {{end}}
 <div class="actions">
@@ -62,6 +67,11 @@
   <div class="caption"><h2>Photo {{.Number}}</h2></div>
   {{if $.Data.ShowTotals}}
   <p class="total">{{if .Count}}<strong>{{average .Average}} ★</strong> average from {{plural .Count "rating"}}{{else}}No ratings yet{{end}}</p>
+  {{if .Named}}
+  <ul class="named-ratings" aria-label="Who gave which rating">
+    {{range .Named}}<li><span class="voter-name">{{if .Name}}{{.Name}}{{else}}(no name from login){{end}}</span> <span>{{.Score}} ★</span></li>{{end}}
+  </ul>
+  {{end}}
   {{end}}
   {{if $.Data.Editable}}
   <div class="stack">

@@ -373,7 +373,8 @@ func (s *Server) saveRatings(w http.ResponseWriter, r *http.Request) {
 		}
 		scores[it.ID] = score
 	}
-	err = s.store.SaveRatings(r.Context(), p.ID, s.voterHash(p.ID, identityFrom(r)), scores)
+	id := identityFrom(r)
+	err = s.store.SaveRatings(r.Context(), p.ID, store.Voter{Hash: s.voterHash(p.ID, id), Name: id.Name}, scores)
 	if errors.Is(err, store.ErrConflict) {
 		s.renderError(w, r, http.StatusConflict, "This poll has closed, so your last changes weren't saved.")
 		return
@@ -441,6 +442,8 @@ type adminItem struct {
 	Number  int
 	Count   int
 	Average float64
+	// Named lists who gave what. It's only ever filled in for a named poll.
+	Named []store.NamedRating
 }
 
 type adminPollData struct {
@@ -473,6 +476,13 @@ func (s *Server) renderAdminPoll(w http.ResponseWriter, r *http.Request, status,
 		s.fail(w, r, err)
 		return
 	}
+	named := map[string][]store.NamedRating{}
+	if !p.Anonymous {
+		if named, err = s.store.NamedRatings(r.Context(), p.ID); err != nil {
+			s.fail(w, r, err)
+			return
+		}
+	}
 	data := adminPollData{
 		Poll:       p,
 		Voters:     voters,
@@ -488,7 +498,7 @@ func (s *Server) renderAdminPoll(w http.ResponseWriter, r *http.Request, status,
 	}
 	for n, it := range items {
 		t := totals[it.ID]
-		data.Items = append(data.Items, adminItem{Item: it, Number: n + 1, Count: t.Count, Average: t.Average})
+		data.Items = append(data.Items, adminItem{Item: it, Number: n + 1, Count: t.Count, Average: t.Average, Named: named[it.ID]})
 	}
 	s.render(w, r, status, "admin_poll", p.Title, data)
 }
@@ -707,10 +717,11 @@ func (s *Server) saveNotes(w http.ResponseWriter, r *http.Request) bool {
 const (
 	settingsMarker       = "settings"
 	pollDescriptionField = "poll_description"
+	anonymousField       = "anonymous"
 )
 
 func isSettingsField(name string) bool {
-	return name == settingsMarker || name == pollDescriptionField
+	return name == settingsMarker || name == pollDescriptionField || name == anonymousField
 }
 
 // draftSettings reads the poll's settings from the notes form. It returns nil
@@ -724,7 +735,7 @@ func draftSettings(form url.Values) (*store.Settings, string) {
 	if !utf8.ValidString(description) || utf8.RuneCountInString(description) > maxPollDescriptionRunes {
 		return nil, fmt.Sprintf("The poll description can have up to %d characters.", maxPollDescriptionRunes)
 	}
-	return &store.Settings{Description: description}, ""
+	return &store.Settings{Description: description, Anonymous: form.Get(anonymousField) == "1"}, ""
 }
 
 func (s *Server) adminSaveNotes(w http.ResponseWriter, r *http.Request) {

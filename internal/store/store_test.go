@@ -56,10 +56,10 @@ func TestRatingsReplaceAndClear(t *testing.T) {
 	voter := []byte("voter")
 	a, b := items[0].ID, items[1].ID
 
-	if err := s.SaveRatings(ctx, p.ID, voter, map[string]int{a: 3, b: 5}); err != nil {
+	if err := s.SaveRatings(ctx, p.ID, Voter{Hash: voter}, map[string]int{a: 3, b: 5}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SaveRatings(ctx, p.ID, voter, map[string]int{a: 1}); err != nil {
+	if err := s.SaveRatings(ctx, p.ID, Voter{Hash: voter}, map[string]int{a: 1}); err != nil {
 		t.Fatal(err)
 	}
 	got, err := s.VoterRatings(ctx, p.ID, voter)
@@ -77,7 +77,7 @@ func TestRatingsReplaceAndClear(t *testing.T) {
 		t.Errorf("changing a rating added a vote: totals %v, voters %d", totals, voters)
 	}
 
-	if err := s.SaveRatings(ctx, p.ID, voter, map[string]int{a: 0}); err != nil {
+	if err := s.SaveRatings(ctx, p.ID, Voter{Hash: voter}, map[string]int{a: 0}); err != nil {
 		t.Fatal(err)
 	}
 	got, _ = s.VoterRatings(ctx, p.ID, voter)
@@ -91,7 +91,7 @@ func TestTotalsAcrossVoters(t *testing.T) {
 	p, items := pollWithItems(t, s, StateOpen, 2)
 	a, b := items[0].ID, items[1].ID
 	for voter, score := range map[string]int{"one": 2, "two": 5} {
-		if err := s.SaveRatings(ctx, p.ID, []byte(voter), map[string]int{a: score}); err != nil {
+		if err := s.SaveRatings(ctx, p.ID, Voter{Hash: []byte(voter)}, map[string]int{a: score}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -111,7 +111,7 @@ func TestRatingsOnlyWhileOpen(t *testing.T) {
 	s, _ := open(t)
 	for _, state := range []State{StateDraft, StateClosed} {
 		p, items := pollWithItems(t, s, state, 1)
-		err := s.SaveRatings(ctx, p.ID, []byte("voter"), map[string]int{items[0].ID: 3})
+		err := s.SaveRatings(ctx, p.ID, Voter{Hash: []byte("voter")}, map[string]int{items[0].ID: 3})
 		if !errors.Is(err, ErrConflict) {
 			t.Errorf("%s poll: err = %v, want ErrConflict", state, err)
 		}
@@ -123,10 +123,10 @@ func TestRatingsRejectInvalid(t *testing.T) {
 	p, items := pollWithItems(t, s, StateOpen, 1)
 	other, otherItems := pollWithItems(t, s, StateOpen, 1)
 
-	if err := s.SaveRatings(ctx, p.ID, []byte("v"), map[string]int{otherItems[0].ID: 3}); !errors.Is(err, ErrNotFound) {
+	if err := s.SaveRatings(ctx, p.ID, Voter{Hash: []byte("v")}, map[string]int{otherItems[0].ID: 3}); !errors.Is(err, ErrNotFound) {
 		t.Errorf("item from another poll: err = %v, want ErrNotFound", err)
 	}
-	if err := s.SaveRatings(ctx, p.ID, []byte("v"), map[string]int{items[0].ID: 6}); err == nil {
+	if err := s.SaveRatings(ctx, p.ID, Voter{Hash: []byte("v")}, map[string]int{items[0].ID: 6}); err == nil {
 		t.Error("score 6 was accepted")
 	}
 	totals, _, _ := s.Totals(ctx, other.ID)
@@ -258,7 +258,7 @@ func TestDeletePollErasesDataFromDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	voter := []byte("VOTER-HASH-MARKER")
-	if err := s.SaveRatings(ctx, p.ID, voter, map[string]int{item.ID: 4}); err != nil {
+	if err := s.SaveRatings(ctx, p.ID, Voter{Hash: voter}, map[string]int{item.ID: 4}); err != nil {
 		t.Fatal(err)
 	}
 	if !fileContains(t, path, marker) {
@@ -360,8 +360,8 @@ func TestMigrationKeepsExistingPolls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Title != "Old poll" || p.State != StateOpen || p.Description != "" {
-		t.Errorf("migrated poll = %+v, want the old title and state with no description", p)
+	if p.Title != "Old poll" || p.State != StateOpen || p.Description != "" || !p.Anonymous {
+		t.Errorf("migrated poll = %+v, want the old title and state, anonymous, with no description", p)
 	}
 	items, _ := s.Items(ctx, "p1")
 	if len(items) != 1 || items[0].Description != "old note" {
@@ -406,5 +406,104 @@ func TestSaveDraftIsAllOrNothing(t *testing.T) {
 	}
 	if got, _ := s.Poll(ctx, p.ID); got.Description != "" {
 		t.Errorf("a failed save still changed the description to %q", got.Description)
+	}
+}
+
+func TestNewPollsAreAnonymous(t *testing.T) {
+	s, _ := open(t)
+	p, _ := pollWithItems(t, s, StateDraft, 0)
+	if got, _ := s.Poll(ctx, p.ID); !got.Anonymous || !p.Anonymous {
+		t.Errorf("a new poll isn't anonymous: %+v", got)
+	}
+}
+
+// In an anonymous poll the voter's name never reaches the database, even
+// though the caller passes it.
+func TestAnonymousPollNeverStoresNames(t *testing.T) {
+	s, path := open(t)
+	p, items := pollWithItems(t, s, StateOpen, 1)
+	const name = "A-PRIVATE-NAME"
+	if err := s.SaveRatings(ctx, p.ID, Voter{Hash: []byte("voter"), Name: name}, map[string]int{items[0].ID: 4}); err != nil {
+		t.Fatal(err)
+	}
+	named, err := s.NamedRatings(ctx, p.ID)
+	if err != nil || len(named) != 0 {
+		t.Errorf("named ratings = %v, err %v, want none", named, err)
+	}
+	var rows int
+	s.db.QueryRow(`SELECT COUNT(*) FROM voters`).Scan(&rows)
+	if rows != 0 {
+		t.Errorf("voters has %d rows", rows)
+	}
+	if fileContains(t, path, []byte(name)) || fileContains(t, path+"-wal", []byte(name)) {
+		t.Error("the name is written to disk")
+	}
+}
+
+func TestNamedPollShowsWhoGaveWhat(t *testing.T) {
+	s, _ := open(t)
+	p, items := pollWithItems(t, s, StateDraft, 2)
+	if err := s.SaveDraft(ctx, p.ID, &Settings{Anonymous: false}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetState(ctx, p.ID, StateDraft, StateOpen); err != nil {
+		t.Fatal(err)
+	}
+	a, b := items[0].ID, items[1].ID
+	save := func(hash, name string, scores map[string]int) {
+		t.Helper()
+		if err := s.SaveRatings(ctx, p.ID, Voter{Hash: []byte(hash), Name: name}, scores); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("h1", "Bea", map[string]int{a: 5, b: 2})
+	save("h2", "Al", map[string]int{a: 3})
+	save("h1", "Bea renamed", map[string]int{b: 0}) // a later save updates the name and clears b
+
+	named, err := s.NamedRatings(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []NamedRating{{"Al", 3}, {"Bea renamed", 5}}
+	if len(named[a]) != 2 || named[a][0] != want[0] || named[a][1] != want[1] {
+		t.Errorf("photo a = %v, want %v", named[a], want)
+	}
+	if len(named[b]) != 0 {
+		t.Errorf("photo b = %v, want the cleared rating gone", named[b])
+	}
+	// Ratings are still stored under the hash, as in anonymous polls.
+	if got, _ := s.VoterRatings(ctx, p.ID, []byte("h1")); got[a] != 5 {
+		t.Errorf("voter ratings = %v", got)
+	}
+}
+
+func TestAnonymousSettingLockedOnceOpen(t *testing.T) {
+	s, _ := open(t)
+	for _, state := range []State{StateOpen, StateClosed} {
+		p, _ := pollWithItems(t, s, state, 0)
+		if err := s.SaveDraft(ctx, p.ID, &Settings{Anonymous: false}, nil); !errors.Is(err, ErrConflict) {
+			t.Errorf("%s poll: err = %v, want ErrConflict", state, err)
+		}
+		if got, _ := s.Poll(ctx, p.ID); !got.Anonymous {
+			t.Errorf("%s poll became named", state)
+		}
+	}
+}
+
+func TestDeletePollRemovesNames(t *testing.T) {
+	s, _ := open(t)
+	p, items := pollWithItems(t, s, StateDraft, 1)
+	s.SaveDraft(ctx, p.ID, &Settings{Anonymous: false}, nil)
+	s.SetState(ctx, p.ID, StateDraft, StateOpen)
+	if err := s.SaveRatings(ctx, p.ID, Voter{Hash: []byte("h"), Name: "N"}, map[string]int{items[0].ID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeletePoll(ctx, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	var rows int
+	s.db.QueryRow(`SELECT COUNT(*) FROM voters`).Scan(&rows)
+	if rows != 0 {
+		t.Errorf("deleting the poll left %d names", rows)
 	}
 }

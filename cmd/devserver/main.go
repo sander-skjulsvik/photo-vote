@@ -168,7 +168,7 @@ func seed(st *store.Store) error {
 		for i, score := range scores {
 			ratings[items[i].ID] = score
 		}
-		if err := st.SaveRatings(ctx, closed.ID, []byte(fmt.Sprintf("seed-%d", v)), ratings); err != nil {
+		if err := st.SaveRatings(ctx, closed.ID, store.Voter{Hash: []byte(fmt.Sprintf("seed-%d", v))}, ratings); err != nil {
 			return err
 		}
 	}

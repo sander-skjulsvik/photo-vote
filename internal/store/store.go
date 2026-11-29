@@ -52,14 +52,31 @@ type Poll struct {
 	// Description is shown to voters at the top of the poll. It can be empty,
 	// and only changes while the poll is a draft.
 	Description string
-	State       State
-	CreatedAt   time.Time
+	// Anonymous polls store ratings under the keyed hash only. Named polls also
+	// store each voter's name, so the owner sees who gave what.
+	Anonymous bool
+	State     State
+	CreatedAt time.Time
 }
 
 // Settings are the parts of a poll the owner sets on the manage page. Like the
 // notes, they can only change while the poll is a draft.
 type Settings struct {
 	Description string
+	Anonymous   bool
+}
+
+// Voter is the person saving ratings: the keyed hash their ratings are stored
+// under, and their name, which is stored only in a named poll.
+type Voter struct {
+	Hash []byte
+	Name string
+}
+
+// NamedRating is one person's rating in a named poll.
+type NamedRating struct {
+	Name  string
+	Score int
 }
 
 // Item is the thing being rated. It has one photo for now, and is separate
@@ -133,6 +150,17 @@ CREATE INDEX ratings_item ON ratings(item_id);
 `, `
 -- Existing polls get an empty description.
 ALTER TABLE polls ADD COLUMN description TEXT NOT NULL DEFAULT '';
+`, `
+-- Existing polls stay anonymous.
+ALTER TABLE polls ADD COLUMN anonymous INTEGER NOT NULL DEFAULT 1 CHECK (anonymous IN (0, 1));
+-- Names of the people who rated in a named poll, next to the keyed hash their
+-- ratings are stored under. Anonymous polls never have rows here.
+CREATE TABLE voters (
+	poll_id    TEXT NOT NULL REFERENCES polls(id) ON DELETE CASCADE,
+	voter_hash BLOB NOT NULL,
+	name       TEXT NOT NULL,
+	PRIMARY KEY (poll_id, voter_hash)
+) WITHOUT ROWID;
 `}
 
 // Open opens the database at path and brings its schema up to date.
@@ -210,14 +238,14 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
-const pollColumns = `id, title, description, state, created_at`
+const pollColumns = `id, title, description, anonymous, state, created_at`
 
 type scanner interface{ Scan(dest ...any) error }
 
 func scanPoll(row scanner) (Poll, error) {
 	var p Poll
 	var created int64
-	if err := row.Scan(&p.ID, &p.Title, &p.Description, &p.State, &created); err != nil {
+	if err := row.Scan(&p.ID, &p.Title, &p.Description, &p.Anonymous, &p.State, &created); err != nil {
 		return Poll{}, err
 	}
 	p.CreatedAt = time.Unix(created, 0).UTC()
@@ -226,10 +254,10 @@ func scanPoll(row scanner) (Poll, error) {
 
 // CreatePoll adds a new draft poll.
 func (s *Store) CreatePoll(ctx context.Context, title string) (Poll, error) {
-	p := Poll{ID: newID(), Title: title, State: StateDraft, CreatedAt: time.Now().UTC().Truncate(time.Second)}
+	p := Poll{ID: newID(), Title: title, Anonymous: true, State: StateDraft, CreatedAt: time.Now().UTC().Truncate(time.Second)}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO polls (id, title, state, created_at) VALUES (?, ?, ?, ?)`,
-		p.ID, p.Title, p.State, p.CreatedAt.Unix())
+		`INSERT INTO polls (id, title, anonymous, state, created_at) VALUES (?, ?, ?, ?, ?)`,
+		p.ID, p.Title, p.Anonymous, p.State, p.CreatedAt.Unix())
 	if err != nil {
 		return Poll{}, fmt.Errorf("create poll: %w", err)
 	}
@@ -436,7 +464,8 @@ func (s *Store) SaveDraft(ctx context.Context, pollID string, settings *Settings
 			if state != StateDraft {
 				return ErrConflict
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE polls SET description = ? WHERE id = ?`, settings.Description, pollID); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE polls SET description = ?, anonymous = ? WHERE id = ?`,
+				settings.Description, settings.Anonymous, pollID); err != nil {
 				return err
 			}
 		}
@@ -526,11 +555,14 @@ func (s *Store) Photo(ctx context.Context, photoID string) (StoredPhoto, error) 
 // SaveRatings applies one voter's changes to a poll in one transaction. A score
 // of 0 clears the rating, and items not in scores are left as they are. It
 // returns ErrConflict if the poll isn't open, which also covers a poll closing
-// while the voter's form was on screen.
-func (s *Store) SaveRatings(ctx context.Context, pollID string, voterHash []byte, scores map[string]int) error {
+// while the voter's form was on screen. The voter's name is stored only if the
+// poll is named; in an anonymous poll it never reaches the database.
+func (s *Store) SaveRatings(ctx context.Context, pollID string, voter Voter, scores map[string]int) error {
+	voterHash := voter.Hash
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		var state State
-		err := tx.QueryRowContext(ctx, `SELECT state FROM polls WHERE id = ?`, pollID).Scan(&state)
+		var anonymous bool
+		err := tx.QueryRowContext(ctx, `SELECT state, anonymous FROM polls WHERE id = ?`, pollID).Scan(&state, &anonymous)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -539,6 +571,14 @@ func (s *Store) SaveRatings(ctx context.Context, pollID string, voterHash []byte
 		}
 		if state != StateOpen {
 			return ErrConflict
+		}
+		if !anonymous {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO voters (poll_id, voter_hash, name) VALUES (?, ?, ?)
+				ON CONFLICT (poll_id, voter_hash) DO UPDATE SET name = excluded.name`,
+				pollID, voterHash, voter.Name); err != nil {
+				return err
+			}
 		}
 		for itemID, score := range scores {
 			if score < 0 || score > 5 {
@@ -631,4 +671,31 @@ func (s *Store) Totals(ctx context.Context, pollID string) (map[string]Total, in
 		return nil, 0, fmt.Errorf("count voters: %w", err)
 	}
 	return totals, voters, nil
+}
+
+// NamedRatings returns who gave which rating in a named poll, by item ID, sorted
+// by name. An anonymous poll has no names, so it returns nothing for one.
+func (s *Store) NamedRatings(ctx context.Context, pollID string) (map[string][]NamedRating, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT r.item_id, v.name, r.score
+		FROM ratings r
+		JOIN items i ON i.id = r.item_id
+		JOIN polls p ON p.id = i.poll_id
+		JOIN voters v ON v.poll_id = i.poll_id AND v.voter_hash = r.voter_hash
+		WHERE i.poll_id = ? AND p.anonymous = 0
+		ORDER BY v.name, r.score`, pollID)
+	if err != nil {
+		return nil, fmt.Errorf("read named ratings: %w", err)
+	}
+	defer rows.Close()
+	named := make(map[string][]NamedRating)
+	for rows.Next() {
+		var itemID string
+		var nr NamedRating
+		if err := rows.Scan(&itemID, &nr.Name, &nr.Score); err != nil {
+			return nil, fmt.Errorf("read named rating: %w", err)
+		}
+		named[itemID] = append(named[itemID], nr)
+	}
+	return named, rows.Err()
 }

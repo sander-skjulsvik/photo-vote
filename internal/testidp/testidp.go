@@ -223,6 +223,9 @@ func (i *IDP) token(w http.ResponseWriter, r *http.Request) {
 	if slices.Contains(strings.Fields(g.scope), "groups") {
 		claims["groups"] = g.user.Groups
 	}
+	if slices.Contains(strings.Fields(g.scope), "name") {
+		claims["name"] = g.user.Label
+	}
 	if mutate != nil {
 		mutate(claims)
 	}

@@ -429,7 +429,7 @@ func TestLoginRequestIsSafeAndMinimal(t *testing.T) {
 	if q.Get("state") == "" || q.Get("nonce") == "" {
 		t.Error("login is missing state or nonce")
 	}
-	if q.Get("scope") != "openid groups" {
+	if q.Get("scope") != "openid groups name" {
 		t.Errorf("scope = %q, want only what the app needs", q.Get("scope"))
 	}
 }
@@ -998,7 +998,8 @@ func TestNothingLinksPeopleToRatings(t *testing.T) {
 	hashA := VoterHash(e.secret, pollID, voterA.Sub)
 	hashB := VoterHash(e.secret, pollID, voterB.Sub)
 	subs := []string{owner.Sub, voterA.Sub, voterB.Sub}
-	identifying := append(append([]string{}, subs...), hex.EncodeToString(hashA), hex.EncodeToString(hashB))
+	names := []string{voterA.Label, voterB.Label} // "Owner" is also in "Owner's note"
+	identifying := append(append(append([]string{}, subs...), names...), hex.EncodeToString(hashA), hex.EncodeToString(hashB))
 
 	t.Run("pages", func(t *testing.T) {
 		pages := map[string]string{
@@ -1048,7 +1049,7 @@ func TestNothingLinksPeopleToRatings(t *testing.T) {
 		if !bytes.Contains(disk, []byte(title)) {
 			t.Fatal("test is broken: the poll isn't in the files being searched")
 		}
-		for _, sub := range subs {
+		for _, sub := range append(append([]string{}, subs...), names...) {
 			if bytes.Contains(disk, []byte(sub)) {
 				t.Errorf("%q is written to disk", sub)
 			}
@@ -1401,5 +1402,102 @@ func TestPollDescription(t *testing.T) {
 	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/close", nil), http.StatusSeeOther)
 	if !strings.Contains(e.get(e.login(voterA), "/polls/"+p.ID).Body, `class="poll-description"`) {
 		t.Error("the results page doesn't show the description")
+	}
+}
+
+// A poll is anonymous unless the owner unticks the box while it's a draft.
+// Voters are told which kind it is. In a named poll only the owner sees who
+// gave what; voters never see a name.
+func TestAnonymousSetting(t *testing.T) {
+	e := newEnv(t)
+	p, items := e.poll("Draft", store.StateDraft, 2)
+	o := e.login(owner)
+
+	page := e.get(o, "/admin/polls/"+p.ID).Body
+	if !strings.Contains(page, `name="anonymous" value="1" form="notes" aria-describedby="anonymous-hint" checked`) {
+		t.Error("a new poll's anonymous box isn't ticked")
+	}
+	anonymous := func() bool {
+		t.Helper()
+		got, err := e.st.Poll(bg, p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got.Anonymous
+	}
+	// Buttons that submit the form without the settings leave it alone.
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/notes", url.Values{notePrefix + items[0].ID: {"n"}}), http.StatusSeeOther)
+	if !anonymous() {
+		t.Fatal("a form without the settings made the poll named")
+	}
+	// The box unticked sends nothing, which with the marker means named.
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/notes", url.Values{settingsMarker: {"1"}}), http.StatusSeeOther)
+	if anonymous() {
+		t.Fatal("unticking the box didn't make the poll named")
+	}
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/notes", url.Values{settingsMarker: {"1"}, anonymousField: {"1"}}), http.StatusSeeOther)
+	if !anonymous() {
+		t.Fatal("ticking the box didn't make the poll anonymous again")
+	}
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/open", url.Values{settingsMarker: {"1"}}), http.StatusSeeOther)
+	if anonymous() {
+		t.Fatal("opening didn't save the setting")
+	}
+
+	// Fixed once open.
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/notes", url.Values{settingsMarker: {"1"}, anonymousField: {"1"}}), http.StatusConflict)
+	if anonymous() {
+		t.Error("a named poll became anonymous after opening")
+	}
+	if page := e.get(o, "/admin/polls/"+p.ID).Body; strings.Contains(page, `name="anonymous"`) {
+		t.Error("an open poll's manage page still has the anonymous box")
+	}
+
+	a, b := e.login(voterA), e.login(voterB)
+	if page := e.get(a, "/polls/"+p.ID).Body; !strings.Contains(page, "This poll isn't anonymous.") {
+		t.Error("the voter isn't told the poll is named")
+	}
+	wantStatus(t, e.post(a, "/polls/"+p.ID+"/ratings", rate(items, 5, 2)), http.StatusSeeOther)
+	wantStatus(t, e.post(b, "/polls/"+p.ID+"/ratings", rate(items, 1)), http.StatusSeeOther)
+
+	ownerPage := e.get(o, "/admin/polls/"+p.ID).Body
+	for _, want := range []string{
+		`<span class="voter-name">` + voterA.Label + `</span> <span>5 ★</span>`,
+		`<span class="voter-name">` + voterB.Label + `</span> <span>1 ★</span>`,
+		`<span class="voter-name">` + voterA.Label + `</span> <span>2 ★</span>`,
+	} {
+		if !strings.Contains(ownerPage, want) {
+			t.Errorf("the owner's page doesn't show %s", want)
+		}
+	}
+
+	wantStatus(t, e.post(o, "/admin/polls/"+p.ID+"/close", nil), http.StatusSeeOther)
+	for name, page := range map[string]string{
+		"voter A's results": e.get(a, "/polls/"+p.ID).Body,
+		"voter B's results": e.get(b, "/polls/"+p.ID).Body,
+		"voter home":        e.get(a, "/").Body,
+	} {
+		for _, n := range []string{voterA.Label, voterB.Label} {
+			if strings.Contains(page, n) {
+				t.Errorf("%s shows the name %q", name, n)
+			}
+		}
+	}
+	if !strings.Contains(e.get(o, "/admin/polls/"+p.ID).Body, voterA.Label) {
+		t.Error("the owner no longer sees names after close")
+	}
+}
+
+// An anonymous poll is told so, and its owner page lists no names.
+func TestAnonymousPollIsLabelled(t *testing.T) {
+	e := newEnv(t)
+	p, items := e.poll("Open", store.StateOpen, 1)
+	a := e.login(voterA)
+	if page := e.get(a, "/polls/"+p.ID).Body; !strings.Contains(page, "This poll is anonymous.") {
+		t.Error("the voter isn't told the poll is anonymous")
+	}
+	wantStatus(t, e.post(a, "/polls/"+p.ID+"/ratings", rate(items, 4)), http.StatusSeeOther)
+	if page := e.get(e.login(owner), "/admin/polls/"+p.ID).Body; strings.Contains(page, "named-ratings") || strings.Contains(page, voterA.Label) {
+		t.Error("an anonymous poll's owner page lists who rated")
 	}
 }

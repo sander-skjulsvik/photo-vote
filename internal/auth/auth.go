@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -63,7 +64,10 @@ type Config struct {
 
 // Identity is a logged-in person. It's kept in memory only.
 type Identity struct {
-	Sub   string
+	Sub string
+	// Name is the person's display name. It's written to disk only when they
+	// rate or comment in a named poll.
+	Name  string
 	Voter bool
 	Owner bool
 }
@@ -128,8 +132,10 @@ func (m *Manager) oauthConfig(p *oidc.Provider) *oauth2.Config {
 		ClientSecret: m.cfg.ClientSecret,
 		RedirectURL:  m.cfg.RedirectURL,
 		Endpoint:     p.Endpoint(),
-		// Only what the app needs: no email and no name.
-		Scopes: []string{oidc.ScopeOpenID, "groups"},
+		// Only what the app needs: no email. The name is for named polls, and
+		// comes from the app's own scope mapping, not the standard profile scope,
+		// which would also send every group the person is in.
+		Scopes: []string{oidc.ScopeOpenID, "groups", "name"},
 	}
 }
 
@@ -204,6 +210,7 @@ func (m *Manager) Complete(ctx context.Context, flowID, state, code string) (tok
 	}
 	var claims struct {
 		Groups []string `json:"groups"`
+		Name   string   `json:"name"`
 	}
 	if err := idToken.Claims(&claims); err != nil {
 		return "", "", rejected("unreadable claims", nil)
@@ -214,6 +221,7 @@ func (m *Manager) Complete(ctx context.Context, flowID, state, code string) (tok
 
 	id := Identity{
 		Sub:   idToken.Subject,
+		Name:  strings.TrimSpace(claims.Name),
 		Voter: slices.Contains(claims.Groups, m.cfg.VoterGroup),
 		Owner: slices.Contains(claims.Groups, m.cfg.OwnerGroup),
 	}
